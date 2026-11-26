@@ -24,6 +24,7 @@ alloy-rpc-types-trace.workspace = true
 alloy-serde.workspace = true
 alloy-sol-types.workspace = true
 alloy-transport.workspace = true
+alloy-transport-http.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
@@ -49,6 +50,8 @@ url.workspace = true
 
 [dev-dependencies]
 alloy-provider = { workspace = true, features = ["debug-api", "anvil-node"] }
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros", "test-util"] }
 

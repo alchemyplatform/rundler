@@ -16,6 +16,7 @@ use std::time::Duration;
 use alloy_provider::{Provider as AlloyProvider, ProviderBuilder, network::AnyNetwork};
 use alloy_rpc_client::ClientBuilder;
 use alloy_transport::{TransportError, TransportErrorKind};
+use capped_http::{CappedHttp, MAX_TRACE_RESPONSE_BYTES};
 use evm::AlloyEvmProvider;
 use metrics::AlloyMetricLayer;
 use tower::{BoxError, ServiceBuilder, timeout::error::Elapsed};
@@ -25,6 +26,7 @@ use crate::EvmProvider;
 
 mod da;
 pub use da::new_alloy_da_gas_oracle;
+mod capped_http;
 mod consistency_retry;
 pub(crate) mod entry_point;
 pub(crate) mod evm;
@@ -103,6 +105,8 @@ pub fn new_alloy_provider(
     let timeout_layer = ServiceBuilder::new()
         .map_err(map_timeout_error)
         .timeout(Duration::from_secs(config.client_timeout_seconds));
+    let transport = CappedHttp::new(config.rpc_url.clone(), MAX_TRACE_RESPONSE_BYTES);
+    let is_local = transport.guess_local();
 
     // Build the client with layers based on configuration
     let client = match (
@@ -114,21 +118,21 @@ pub fn new_alloy_provider(
             .layer(create_consistency_layer(config))
             .layer(metric_layer)
             .layer(timeout_layer)
-            .http(config.rpc_url.clone()),
+            .transport(transport, is_local),
         (true, false) => ClientBuilder::default()
             .layer(create_rate_limit_layer(config))
             .layer(metric_layer)
             .layer(timeout_layer)
-            .http(config.rpc_url.clone()),
+            .transport(transport, is_local),
         (false, true) => ClientBuilder::default()
             .layer(create_consistency_layer(config))
             .layer(metric_layer)
             .layer(timeout_layer)
-            .http(config.rpc_url.clone()),
+            .transport(transport, is_local),
         (false, false) => ClientBuilder::default()
             .layer(metric_layer)
             .layer(timeout_layer)
-            .http(config.rpc_url.clone()),
+            .transport(transport, is_local),
     };
 
     Ok(ProviderBuilder::new()

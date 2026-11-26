@@ -27,7 +27,7 @@ use rundler_contracts::v0_6::{
     IAggregator,
     IEntryPoint::{
         ExecutionResult as ExecutionResultV0_6, FailedOp, IEntryPointCalls, IEntryPointErrors,
-        IEntryPointInstance,
+        IEntryPointInstance, handleAggregatedOpsCall, handleOpsCall,
     },
     UserOperation as ContractUserOperation, UserOpsPerAggregator as UserOpsPerAggregatorV0_6,
 };
@@ -614,13 +614,16 @@ pub fn decode_ops_from_calldata(
     address: Address,
     calldata: &Bytes,
 ) -> Vec<UserOpsPerAggregator<UserOperation>> {
+    if address != chain_spec.entry_point_address_v0_6 {
+        return vec![];
+    }
+    if !super::handle_ops_calldata_is_compact::<handleOpsCall, handleAggregatedOpsCall>(calldata) {
+        return vec![];
+    }
     let entry_point_calls = match IEntryPointCalls::abi_decode(calldata) {
         Ok(entry_point_calls) => entry_point_calls,
         Err(_) => return vec![],
     };
-    if address != chain_spec.entry_point_address_v0_6 {
-        return vec![];
-    }
 
     match entry_point_calls {
         IEntryPointCalls::handleOps(handle_ops_call) => {

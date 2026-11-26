@@ -19,7 +19,7 @@ use alloy_primitives::{Address, B256, Bytes, TxHash, U256};
 use rundler_types::ExpectedStorage;
 
 use crate::{
-    Block, BlockId, BlockNumberOrTag, FeeHistory, Filter, GasUsedResult,
+    Block, BlockId, BlockNumberOrTag, FeeHistory, Filter, GasUsedResult, GethDebugTracerCallFrame,
     GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace, Log, ProviderResult, RpcRecv,
     RpcSend, SimulationTransactionRequest, StateOverride, Transaction, TransactionReceipt,
     TransactionRequest,
@@ -106,12 +106,17 @@ pub trait EvmProvider: Send + Sync {
         tx: TxHash,
     ) -> ProviderResult<Option<TransactionReceipt>>;
 
-    /// Debug trace a transaction
-    async fn debug_trace_transaction(
+    /// Traces a transaction with the call tracer that `trace_options` selects, and returns
+    /// its top call frame.
+    ///
+    /// Parsing the response straight into a call frame takes less memory than parsing a
+    /// `GethTrace`, which serde can only match to one of its variants after buffering every
+    /// frame.
+    async fn debug_trace_transaction_call(
         &self,
         tx_hash: TxHash,
         trace_options: GethDebugTracingOptions,
-    ) -> ProviderResult<GethTrace>;
+    ) -> ProviderResult<GethDebugTracerCallFrame>;
 
     /// Debug trace a call
     async fn debug_trace_call(

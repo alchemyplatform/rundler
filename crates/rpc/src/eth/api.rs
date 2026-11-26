@@ -305,10 +305,12 @@ mod tests {
         pool::{MockPool, PoolOperation},
         v0_6::{UserOperationBuilder, UserOperationRequiredFields},
     };
+    use tokio::sync::Semaphore;
 
     use super::*;
     use crate::eth::{
-        EntryPointRouteImpl, EntryPointRouterBuilder, UserOperationEventProviderV0_6,
+        EntryPointRouteImpl, EntryPointRouterBuilder, MAX_CONCURRENT_TRACE_LOOKUPS,
+        UserOperationEventProviderV0_6,
     };
 
     #[tokio::test]
@@ -972,7 +974,13 @@ mod tests {
             .add_route(EntryPointRouteImpl::new(
                 Arc::new(entry_point),
                 MockGasEstimator::default(),
-                UserOperationEventProviderV0_6::new(chain_spec.clone(), ep, provider.clone(), None),
+                UserOperationEventProviderV0_6::new(
+                    chain_spec.clone(),
+                    ep,
+                    provider.clone(),
+                    None,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS)),
+                ),
             ))
             .build();
 
@@ -1094,6 +1102,7 @@ mod tests {
                     chain_spec.entry_point_address_v0_6,
                     provider.clone(),
                     event_block_distance_fallback,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS)),
                 ),
             ))
             .event_block_distance(event_block_distance)

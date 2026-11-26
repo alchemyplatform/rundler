@@ -92,6 +92,18 @@ impl EntryPointEvents for EntryPointFiltersV0_7 {
             .collect()
     }
 
+    fn sender_auth_list(auth_list: Vec<Eip7702Auth>, sender: Address) -> Vec<Eip7702Auth> {
+        // Decoding gives an operation the first authorization its sender signed.
+        auth_list
+            .into_iter()
+            .find(|auth| {
+                auth.recover_authority()
+                    .is_ok_and(|authority| authority == sender)
+            })
+            .into_iter()
+            .collect()
+    }
+
     fn before_execution_selector() -> B256 {
         BeforeExecution::SIGNATURE_HASH
     }

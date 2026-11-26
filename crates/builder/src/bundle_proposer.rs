@@ -467,9 +467,9 @@ where
         .with_call_config(GethDebugTracerCallConfig::default().only_top_call());
 
         let evm = self.ep_providers.evm();
-        let trace_fut = evm.debug_trace_transaction(tx_hash, trace_options);
+        let trace_fut = evm.debug_trace_transaction_call(tx_hash, trace_options);
         let get_fut = evm.get_transaction_by_hash(tx_hash);
-        let (trace, tx) = tokio::try_join!(trace_fut, get_fut)
+        let (frame, tx) = tokio::try_join!(trace_fut, get_fut)
             .context("should have fetched trace and tx from provider")?;
 
         let auth_list: Vec<Eip7702Auth> = if let Some(tx) = tx {
@@ -480,10 +480,6 @@ where
             );
             vec![]
         };
-
-        let frame = trace
-            .try_into_call_frame()
-            .context("trace is not a call tracer")?;
 
         let calldata = &frame.input;
         let revert_message = frame.error.as_ref().map_or("", |e| e);

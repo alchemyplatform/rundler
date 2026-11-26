@@ -18,7 +18,7 @@ use alloy_rpc_types_eth::{
     state::{AccountOverride, StateOverride},
 };
 use alloy_rpc_types_trace::geth::{
-    GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
+    CallFrame, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
 };
 use alloy_serde::WithOtherFields;
 use anyhow::Context;
@@ -222,14 +222,14 @@ where
     }
 
     #[instrument(skip_all)]
-    async fn debug_trace_transaction(
+    async fn debug_trace_transaction_call(
         &self,
         tx_hash: TxHash,
         trace_options: GethDebugTracingOptions,
-    ) -> ProviderResult<GethTrace> {
+    ) -> ProviderResult<CallFrame> {
         Ok(self
             .inner
-            .debug_trace_transaction(tx_hash, trace_options)
+            .debug_trace_transaction_call(tx_hash, trace_options)
             .await?)
     }
 

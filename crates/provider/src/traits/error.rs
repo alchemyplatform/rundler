@@ -15,7 +15,14 @@ use alloy_contract::Error as ContractError;
 use alloy_json_rpc::RpcError;
 use alloy_primitives::Bytes;
 use alloy_sol_types::SolError;
-use alloy_transport::{TransportError, TransportErrorKind};
+use alloy_transport::{HttpError, TransportError, TransportErrorKind};
+
+/// The most bytes of text that an error keeps from a response, including the note of how
+/// many bytes it left out.
+///
+/// alloy keeps the whole response in deserialization and HTTP errors, and a response can
+/// be many megabytes. Errors are logged and can outlive the request.
+const MAX_ERROR_TEXT_BYTES: usize = 1024;
 
 /// Error enumeration for the Provider trait
 #[derive(Debug, thiserror::Error)]
@@ -33,7 +40,53 @@ pub enum ProviderError {
 
 impl From<TransportError> for ProviderError {
     fn from(err: TransportError) -> Self {
-        ProviderError::RPC(err)
+        ProviderError::RPC(shorten_response_text(err))
+    }
+}
+
+/// Cuts the response text that `err` keeps down to `MAX_ERROR_TEXT_BYTES`.
+fn shorten_response_text(err: TransportError) -> TransportError {
+    match err {
+        RpcError::DeserError { err, text } if text.len() > MAX_ERROR_TEXT_BYTES => {
+            RpcError::DeserError {
+                err,
+                text: error_text(text.as_bytes()),
+            }
+        }
+        RpcError::Transport(TransportErrorKind::HttpError(HttpError { status, body }))
+            if body.len() > MAX_ERROR_TEXT_BYTES =>
+        {
+            TransportErrorKind::http_error(status, error_text(body.as_bytes()))
+        }
+        err => err,
+    }
+}
+
+/// Returns the start of `response` as text for an error, with the number of bytes left out.
+///
+/// The text of a long response fits in `MAX_ERROR_TEXT_BYTES` with that number, so
+/// shortening the text again leaves it as it is.
+pub(crate) fn error_text(response: &[u8]) -> String {
+    if response.len() <= MAX_ERROR_TEXT_BYTES {
+        return String::from_utf8_lossy(response).into_owned();
+    }
+    // Leave room for the note, which is longest when it counts the whole response.
+    let room = left_out(response.len()).len();
+    let start = utf8_prefix(&response[..MAX_ERROR_TEXT_BYTES - room]);
+    format!("{start}{}", left_out(response.len() - start.len()))
+}
+
+/// The note that ends the text of a long response.
+fn left_out(bytes: usize) -> String {
+    format!("... ({bytes} more bytes)")
+}
+
+/// Returns the longest start of `bytes` that is valid UTF-8. Unlike a lossy conversion, it
+/// never makes the text longer than `bytes`.
+fn utf8_prefix(bytes: &[u8]) -> &str {
+    match str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => str::from_utf8(&bytes[..err.valid_up_to()]).unwrap_or_default(),
     }
 }
 
@@ -93,3 +146,66 @@ impl ProviderError {
 
 /// Result of a provider method call
 pub type ProviderResult<T> = Result<T, ProviderError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_text_keeps_short_responses() {
+        assert_eq!(error_text(b"short"), "short");
+        let max = vec![b'x'; MAX_ERROR_TEXT_BYTES];
+        assert_eq!(error_text(&max).len(), MAX_ERROR_TEXT_BYTES);
+    }
+
+    #[test]
+    fn error_text_keeps_the_start_of_long_responses() {
+        let text = error_text(&[b'x'; 6024]);
+        // The start and the note share the 1024 bytes.
+        assert_eq!(text, format!("{}... (5021 more bytes)", "x".repeat(1003)));
+        assert_eq!(text.len(), MAX_ERROR_TEXT_BYTES);
+    }
+
+    #[test]
+    fn error_text_does_not_shorten_its_own_text() {
+        let text = error_text(&[b'x'; 6024]);
+        assert_eq!(error_text(text.as_bytes()), text);
+    }
+
+    #[test]
+    fn error_text_cuts_long_responses_between_characters() {
+        // Each character takes 3 bytes, so the 1003 bytes before the note end inside one.
+        let text = error_text("€".repeat(2000).as_bytes());
+        assert_eq!(text, format!("{}... (4998 more bytes)", "€".repeat(334)));
+    }
+
+    #[test]
+    fn provider_errors_keep_the_start_of_long_responses() {
+        let long = "x".repeat(6024);
+
+        let json_err = serde_json::from_str::<u64>(&long).unwrap_err();
+        let err = ProviderError::from(TransportError::deser_err(json_err, &long));
+        let ProviderError::RPC(RpcError::DeserError { text, .. }) = &err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(text.ends_with("... (5021 more bytes)"), "{text}");
+
+        let err = ProviderError::from(TransportErrorKind::http_error(502, long));
+        let ProviderError::RPC(RpcError::Transport(TransportErrorKind::HttpError(http))) = &err
+        else {
+            panic!("unexpected error: {err}");
+        };
+        assert_eq!(http.status, 502);
+        assert!(
+            http.body.ends_with("... (5021 more bytes)"),
+            "{}",
+            http.body
+        );
+
+        let err = ProviderError::from(TransportErrorKind::http_error(502, "short".to_string()));
+        assert_eq!(
+            err.to_string(),
+            "RPC Error: HTTP error 502 with body: short"
+        );
+    }
+}

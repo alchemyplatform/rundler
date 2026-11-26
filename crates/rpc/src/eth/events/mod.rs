@@ -20,6 +20,7 @@ use tracing::instrument;
 use crate::types::{RpcUserOperationByHash, RpcUserOperationReceipt};
 
 mod common;
+pub(crate) use common::MAX_CONCURRENT_TRACE_LOOKUPS;
 
 mod v0_6;
 pub(crate) use v0_6::UserOperationEventProviderV0_6;
@@ -343,8 +344,13 @@ fn filter_receipt_logs_matching_user_op(
             && log.address() == reference_log.address()
     };
 
-    let is_user_op_event =
-        |log: &Log| !log.topics().is_empty() && log.topics()[0] == reference_log.topics()[0];
+    // Only the entry point's events separate operations. A contract that an operation calls
+    // can emit a log with the same signature, and that log is one of the operation's logs.
+    let is_user_op_event = |log: &Log| {
+        !log.topics().is_empty()
+            && log.topics()[0] == reference_log.topics()[0]
+            && log.address() == entry_point
+    };
 
     let is_before_execution_log = |log: &Log| {
         !log.topics().is_empty()
@@ -491,9 +497,66 @@ mod tests {
             &receipt,
         );
 
+        // The event from another address isn't the reference event, and it doesn't
+        // separate operations either, so it stays in the operation's logs.
         assert!(result.is_ok(), "{}", result.unwrap_err());
         let result = result.unwrap();
-        assert_eq!(result, receipt.inner.inner.logs()[5..=7]);
+        assert_eq!(result, receipt.inner.inner.logs()[4..=7]);
+    }
+
+    #[test]
+    fn test_filter_receipt_logs_keeps_logs_before_events_from_other_addresses() {
+        // A contract the operation calls emits a log with the user operation event's
+        // signature after the operation's other logs.
+        let reference_log = given_log(UO_OP_TOPIC, "moldy-hash");
+        let mut other_contract_log = given_log(UO_OP_TOPIC, "other-hash");
+        other_contract_log.inner.address = address!("0000000000000000000000000000000000001234");
+
+        let receipt = given_receipt(vec![
+            given_log(BEFORE_EXECUTION_TOPIC, "some-hash"),
+            given_log("transfer-topic", "some-hash"),
+            other_contract_log,
+            reference_log.clone(),
+        ]);
+
+        let result = filter_receipt_logs_matching_user_op(
+            LOG_ADDRESS,
+            before_execution_selector(),
+            &reference_log,
+            &receipt,
+        );
+
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+        let result = result.unwrap();
+        assert_eq!(result, receipt.inner.inner.logs()[1..=3]);
+    }
+
+    #[test]
+    fn test_filter_receipt_logs_ignores_before_execution_from_other_addresses() {
+        // The operation runs a bundle on another entry point, which emits its own
+        // BeforeExecution event.
+        let reference_log = given_log(UO_OP_TOPIC, "moldy-hash");
+        let mut other_entry_point_log = given_log(BEFORE_EXECUTION_TOPIC, "some-hash");
+        other_entry_point_log.inner.address = address!("0000000000000000000000000000000000001234");
+
+        let receipt = given_receipt(vec![
+            given_log(BEFORE_EXECUTION_TOPIC, "some-hash"),
+            given_log("transfer-topic", "some-hash"),
+            other_entry_point_log,
+            given_log("other-topic", "some-hash"),
+            reference_log.clone(),
+        ]);
+
+        let result = filter_receipt_logs_matching_user_op(
+            LOG_ADDRESS,
+            before_execution_selector(),
+            &reference_log,
+            &receipt,
+        );
+
+        assert!(result.is_ok(), "{}", result.unwrap_err());
+        let result = result.unwrap();
+        assert_eq!(result, receipt.inner.inner.logs()[1..=4]);
     }
 
     #[test]

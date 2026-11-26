@@ -88,6 +88,11 @@ impl EntryPointEvents for EntryPointFiltersV0_6 {
             .collect()
     }
 
+    fn sender_auth_list(_auth_list: Vec<Eip7702Auth>, _sender: Address) -> Vec<Eip7702Auth> {
+        // Decoding v0.6 user operations doesn't use authorizations.
+        vec![]
+    }
+
     fn before_execution_selector() -> B256 {
         BeforeExecution::SIGNATURE_HASH
     }
