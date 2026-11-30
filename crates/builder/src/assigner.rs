@@ -1990,9 +1990,9 @@ mod tests {
     async fn test_isolation_reservation_atomic_under_concurrency() {
         // 2 suspects + 1 normal op with 2 signers: isolation limit is 1.
         // Two builders race to isolate concurrently; the capacity check and
-        // the isolating_builders reservation must happen under the same lock
-        // so at most 1 can claim the single slot, even when both requests
-        // are genuinely running in parallel (not just interleaved awaits).
+        // the slot reservation must happen under the same lock so at most 1
+        // can claim the single slot, even when both requests are genuinely
+        // running in parallel (not just interleaved awaits).
         let ops = create_test_ops(&[address(1), address(2), address(3)]);
         let suspect_senders = [address(2), address(3)];
         let ops_for_summaries = ops.clone();
@@ -2015,7 +2015,7 @@ mod tests {
             .expect_get_ops_by_hashes()
             .returning(move |_, hashes| {
                 // Widen the race window so both concurrent callers are
-                // inside assign_isolation_work at the same time.
+                // inside claim_single_op at the same time.
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Ok(ops_for_hashes
                     .iter()

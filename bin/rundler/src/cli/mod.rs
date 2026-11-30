@@ -495,8 +495,9 @@ pub struct CommonArgs {
     )]
     pub max_reservoir_gas: u64,
 
-    /// The most time estimation's reservoir-mode fallback may spend simulating an op for its
-    /// state gas, reservoir and call gas limit
+    /// The time limit for reservoir mode's simulations of an op: in estimation's fallback, which
+    /// finds its state gas, reservoir and call gas limit, and when admitting a bundler-sponsored
+    /// op, which finds its reservoir
     #[arg(
         long = "reservoir_simulation_timeout_ms",
         name = "reservoir_simulation_timeout_ms",

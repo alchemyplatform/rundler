@@ -180,8 +180,9 @@ pub struct Settings {
     /// `rpc.gascap` of at least 2^24 plus this plus
     /// [`RESERVOIR_PROBE_GAS_HEADROOM`](rundler_provider::RESERVOIR_PROBE_GAS_HEADROOM).
     pub max_reservoir_gas: u64,
-    /// The most time the reservoir-mode fallback may spend simulating an op for its state gas,
-    /// reservoir and call gas limit
+    /// The time limit for reservoir mode's simulations of an op: in the reservoir-mode fallback,
+    /// which finds its state gas, reservoir and call gas limit, and when admitting a
+    /// bundler-sponsored op, which finds its reservoir
     pub reservoir_simulation_timeout: Duration,
     /// The most reservoir-mode fallbacks that may run at once; more fall back to the metered
     /// estimate's error

@@ -776,7 +776,7 @@ where
         };
 
         // A reservoir-mode op's PVG must still pay for its reservoir as well.
-        let required_pvg = op.required_pre_verification_gas(
+        let required_pvg = op.required_pvg_to_bundle(
             chain_spec,
             bundle_size,
             required_da_gas,

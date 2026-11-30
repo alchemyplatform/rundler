@@ -620,7 +620,7 @@ where
                 // A reservoir-mode op keeps its mode and reservoir: its PVG must still cover both.
                 // If not, it is ineligible until the requirement falls back, never moved to the
                 // metered path.
-                let required_pvg = op.po.required_pre_verification_gas(
+                let required_pvg = op.po.required_pvg_to_bundle(
                     &chain_spec,
                     bundle_size,
                     required_da_gas,

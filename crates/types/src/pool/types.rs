@@ -182,7 +182,7 @@ impl PoolOperation {
     /// [`UserOperation::required_pre_verification_gas`], discounted by its
     /// `underpriced_bundle_pct` permission, plus its reservoir if it is in reservoir mode. The
     /// discount never applies to the reservoir.
-    pub fn required_pre_verification_gas(
+    pub fn required_pvg_to_bundle(
         &self,
         chain_spec: &ChainSpec,
         bundle_size: usize,
@@ -283,10 +283,10 @@ mod tests {
     }
 
     #[test]
-    fn required_pre_verification_gas_discounts_only_the_metered_requirement() {
+    fn required_pvg_to_bundle_discounts_only_the_metered_requirement() {
         let chain_spec = ChainSpec::default();
         let required = |op: &PoolOperation| {
-            op.required_pre_verification_gas(&chain_spec, 1, 1_000, None, &PvgState::unknown())
+            op.required_pvg_to_bundle(&chain_spec, 1, 1_000, None, &PvgState::unknown())
         };
         let metered = pool_op(UserOperationPermissions::default(), None);
         let base = metered.uo.required_pre_verification_gas(
