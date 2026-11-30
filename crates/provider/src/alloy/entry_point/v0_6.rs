@@ -400,7 +400,7 @@ where
         _state_override: StateOverride,
     ) -> ProviderResult<(TransactionRequest, StateOverride)> {
         Err(anyhow::anyhow!(
-            "EntryPoint v0.6 simulateHandleOp always reverts, which undoes the state to trace"
+            "EntryPoint v0.6 simulateHandleOp always reverts, which undoes the state to measure"
         )
         .into())
     }

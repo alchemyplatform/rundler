@@ -386,9 +386,9 @@ where
     /// least [`gas::reservoir_threshold`], the least state gas that cannot fit under
     /// `max_bundle_execution_gas` next to the op's own computation gas. `R` is that surplus.
     ///
-    /// The op's state gas is not traced: `R` is what its PVG pays for, so state beyond it spills
+    /// The op's state gas is not measured: `R` is what its PVG pays for, so state beyond it spills
     /// into the op's own metered gas and the bundler always recovers. See
-    /// `test/pvg-calibration/docs/reservoir-mode-plan.md`.
+    /// `docs/architecture/glamsterdam_pvg.md`.
     ///
     /// Aggregated and bundler-sponsored ops are not supported, and are rejected by `check` if
     /// their PVG surplus reaches the threshold. A bundler-sponsored op's PVG is zero; its

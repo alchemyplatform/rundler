@@ -222,14 +222,14 @@ pub trait SimulationProvider: Send + Sync {
     ) -> ProviderResult<(SimulationTransactionRequest, StateOverride)>;
 
     /// Construct a `simulateHandleOp` call (`simulateHandleOpNoPostOp` if `skip_post_op`) whose
-    /// trace gives the op's EIP-8037 state gas. The entry point calls `target` with
+    /// simulation gives the op's EIP-8037 state gas. The entry point calls `target` with
     /// `target_call_data` after the op, unless `target` is zero.
     ///
     /// `gas` is the call's gas limit. Whether a call gets a state-gas reservoir for its gas above
     /// `TX_MAX_GAS_LIMIT` depends on the client: without one, the op's state is charged within
     /// its own gas limits and within `gas`, so size both for execution and state.
     /// State that the simulation contract itself would create is pre-set in the override, so the
-    /// traced state gas is the op's own.
+    /// measured state gas is the op's own.
     ///
     /// The returned override is `state_override` (the caller's) merged with the simulation's own,
     /// per account.

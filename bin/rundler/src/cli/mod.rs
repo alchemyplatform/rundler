@@ -498,13 +498,13 @@ pub struct CommonArgs {
     /// The most time estimation's reservoir-mode fallback may spend simulating an op for its
     /// state gas, reservoir and call gas limit
     #[arg(
-        long = "reservoir_trace_timeout_ms",
-        name = "reservoir_trace_timeout_ms",
-        env = "RESERVOIR_TRACE_TIMEOUT_MS",
+        long = "reservoir_simulation_timeout_ms",
+        name = "reservoir_simulation_timeout_ms",
+        env = "RESERVOIR_SIMULATION_TIMEOUT_MS",
         default_value = "10000",
         global = true
     )]
-    pub reservoir_trace_timeout_ms: u64,
+    pub reservoir_simulation_timeout_ms: u64,
 
     /// The most reservoir-mode estimation fallbacks that may run at once
     #[arg(
@@ -731,7 +731,9 @@ impl TryFromWithSpec<&CommonArgs> for EstimationSettings {
             call_gas_allowed_error_pct: value.call_gas_allowed_error_pct,
             max_gas_estimation_rounds: value.max_gas_estimation_rounds,
             max_reservoir_gas: value.max_reservoir_gas,
-            reservoir_trace_timeout: Duration::from_millis(value.reservoir_trace_timeout_ms),
+            reservoir_simulation_timeout: Duration::from_millis(
+                value.reservoir_simulation_timeout_ms,
+            ),
             max_concurrent_reservoir_estimations: value.max_concurrent_reservoir_estimations,
             max_concurrent_sponsored_reservoir_searches: value
                 .max_concurrent_sponsored_reservoir_searches,

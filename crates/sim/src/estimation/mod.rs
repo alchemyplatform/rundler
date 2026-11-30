@@ -182,7 +182,7 @@ pub struct Settings {
     pub max_reservoir_gas: u64,
     /// The most time the reservoir-mode fallback may spend simulating an op for its state gas,
     /// reservoir and call gas limit
-    pub reservoir_trace_timeout: Duration,
+    pub reservoir_simulation_timeout: Duration,
     /// The most reservoir-mode fallbacks that may run at once; more fall back to the metered
     /// estimate's error
     pub max_concurrent_reservoir_estimations: usize,
@@ -240,7 +240,7 @@ struct Metrics {
     #[metric(
         describe = "the distribution of admission's reservoir search time for bundler-sponsored ops."
     )]
-    sponsored_reservoir_trace_ms: Histogram,
+    sponsored_reservoir_search_ms: Histogram,
     #[metric(describe = "the count of reservoir-mode fallbacks that produced an estimate.")]
     reservoir_estimates: Counter,
     #[metric(
@@ -248,7 +248,7 @@ struct Metrics {
     )]
     reservoir_fallbacks_busy: Counter,
     #[metric(describe = "the distribution of reservoir-mode estimation time.")]
-    reservoir_trace_ms: Histogram,
+    reservoir_estimation_ms: Histogram,
     #[metric(describe = "the distribution of the state gas of reservoir-mode estimates.")]
     reservoir_state_gas: Histogram,
     #[metric(
