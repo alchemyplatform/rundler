@@ -12,10 +12,11 @@
 // If not, see https://www.gnu.org/licenses/.
 
 use alloy_primitives::{Address, B256, U256};
+use rundler_utils::math;
 
 use crate::{
-    Entity, EntityType, StakeInfo, StateGasMode, UserOperation, UserOperationPermissions,
-    UserOperationVariant, ValidTimeRange, da::DAGasData, entity::EntityInfos,
+    Entity, EntityType, PvgState, StakeInfo, StateGasMode, UserOperation, UserOperationPermissions,
+    UserOperationVariant, ValidTimeRange, chain::ChainSpec, da::DAGasData, entity::EntityInfos,
 };
 
 /// Information about a pending bundle containing a user operation
@@ -171,6 +172,32 @@ impl PoolOperation {
         self.uo.total_gas_limit() + reservoir_gas
     }
 
+    /// The preVerificationGas this op needs to be bundled: its user operation's
+    /// [`UserOperation::required_pre_verification_gas`], discounted by its
+    /// `underpriced_bundle_pct` permission, plus its reservoir if it is in reservoir mode. The
+    /// discount never applies to the reservoir.
+    pub fn required_pre_verification_gas(
+        &self,
+        chain_spec: &ChainSpec,
+        bundle_size: usize,
+        da_gas: u128,
+        verification_gas_limit_efficiency_reject_threshold: Option<f64>,
+        pvg_state: &PvgState,
+    ) -> u128 {
+        let required_pvg = self.uo.required_pre_verification_gas(
+            chain_spec,
+            bundle_size,
+            da_gas,
+            verification_gas_limit_efficiency_reject_threshold,
+            pvg_state,
+        );
+        let required_pvg = self
+            .perms
+            .underpriced_bundle_pct
+            .map_or(required_pvg, |pct| math::percent_ceil(required_pvg, pct));
+        required_pvg + self.reservoir_gas.unwrap_or(0)
+    }
+
     /// How this op's EIP-8037 state gas is paid for
     pub fn state_gas_mode(&self) -> StateGasMode {
         if self.reservoir_gas.is_some() {
@@ -210,5 +237,84 @@ impl PoolOperation {
     /// Compute the amount of heap memory the PoolOperation takes up.
     pub fn mem_size(&self) -> usize {
         std::mem::size_of::<Self>() + self.uo.heap_size()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Bytes;
+
+    use super::*;
+    use crate::{
+        EntryPointVersion,
+        v0_7::{UserOperationBuilder, UserOperationRequiredFields},
+    };
+
+    fn pool_op(perms: UserOperationPermissions, reservoir_gas: Option<u128>) -> PoolOperation {
+        let uo = UserOperationBuilder::new(
+            &ChainSpec::default(),
+            EntryPointVersion::V0_7,
+            UserOperationRequiredFields {
+                sender: Address::ZERO,
+                nonce: U256::ZERO,
+                call_data: Bytes::new(),
+                signature: Bytes::new(),
+                call_gas_limit: 100_000,
+                verification_gas_limit: 100_000,
+                pre_verification_gas: 0,
+                max_fee_per_gas: 0,
+                max_priority_fee_per_gas: 0,
+            },
+        )
+        .build();
+        PoolOperation {
+            uo: UserOperationVariant::V0_7(uo),
+            entry_point: Address::ZERO,
+            aggregator: None,
+            valid_time_range: ValidTimeRange::all_time(),
+            expected_code_hash: B256::ZERO,
+            sim_block_hash: B256::ZERO,
+            sim_block_number: 0,
+            account_is_staked: false,
+            entity_infos: EntityInfos::default(),
+            da_gas_data: DAGasData::Empty,
+            filter_id: None,
+            perms,
+            sender_is_7702: false,
+            reservoir_gas,
+        }
+    }
+
+    #[test]
+    fn required_pre_verification_gas_discounts_only_the_metered_requirement() {
+        let chain_spec = ChainSpec::default();
+        let required = |op: &PoolOperation| {
+            op.required_pre_verification_gas(&chain_spec, 1, 1_000, None, &PvgState::unknown())
+        };
+        let metered = pool_op(UserOperationPermissions::default(), None);
+        let base = metered.uo.required_pre_verification_gas(
+            &chain_spec,
+            1,
+            1_000,
+            None,
+            &PvgState::unknown(),
+        );
+        assert_eq!(required(&metered), base);
+
+        let discounted = UserOperationPermissions {
+            underpriced_bundle_pct: Some(50),
+            ..Default::default()
+        };
+        let discounted_base = math::percent_ceil(base, 50);
+        assert!(discounted_base < base);
+        assert_eq!(
+            required(&pool_op(discounted.clone(), None)),
+            discounted_base
+        );
+        // The discount never applies to the reservoir.
+        assert_eq!(
+            required(&pool_op(discounted, Some(1_000_000))),
+            discounted_base + 1_000_000
+        );
     }
 }

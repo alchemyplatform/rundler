@@ -775,7 +775,8 @@ where
             }
         };
 
-        let sponsorship_pvg = op.uo.required_pre_verification_gas(
+        // A reservoir-mode op's PVG must still pay for its reservoir as well.
+        let required_pvg = op.required_pre_verification_gas(
             chain_spec,
             bundle_size,
             required_da_gas,
@@ -785,16 +786,6 @@ where
             ),
             &pvg_state,
         );
-
-        let required_pvg = op
-            .perms
-            .underpriced_bundle_pct
-            .map_or(sponsorship_pvg, |pct| {
-                math::percent_ceil(sponsorship_pvg, pct)
-            });
-        // A reservoir-mode op's PVG must still pay for its reservoir as well. The discount above
-        // never applies to the reservoir.
-        let required_pvg = required_pvg + op.reservoir_gas.unwrap_or(0);
 
         if op.uo.pre_verification_gas() < required_pvg && op.perms.bundler_sponsorship.is_none() {
             self.emit(BuilderEvent::skipped_op(
