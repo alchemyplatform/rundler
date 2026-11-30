@@ -53,7 +53,7 @@ mod storage;
 pub use storage::*;
 
 mod state_gas;
-pub use state_gas::{StateGasMode, TX_MAX_GAS_LIMIT};
+pub use state_gas::TX_MAX_GAS_LIMIT;
 
 mod validation_results;
 pub use validation_results::{

@@ -902,7 +902,7 @@ mod tests {
     fn mempool_op_roundtrip_preserves_reservoir_gas() {
         use alloy_primitives::Bytes;
         use rundler_types::{
-            EntityInfos, EntryPointVersion, StateGasMode, UserOperationPermissions, ValidTimeRange,
+            EntityInfos, EntryPointVersion, UserOperationPermissions, ValidTimeRange,
             chain::ChainSpec, da::DAGasData, pool::PoolOperation, v0_7,
         };
 
@@ -943,14 +943,6 @@ mod tests {
             let decoded =
                 PoolOperation::try_uo_from_proto(MempoolOp::from(&op), &chain_spec).unwrap();
             assert_eq!(decoded.reservoir_gas, reservoir_gas);
-            assert_eq!(
-                decoded.state_gas_mode(),
-                if reservoir_gas.is_some() {
-                    StateGasMode::Reservoir
-                } else {
-                    StateGasMode::Metered
-                }
-            );
         }
     }
 

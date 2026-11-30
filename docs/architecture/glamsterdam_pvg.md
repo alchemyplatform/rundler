@@ -42,7 +42,7 @@ All reads go through `rundler_sim::gas::load_pvg_state`. The state is read as so
 
 ## Reservoir mode
 
-An op whose execution plus state gas does not fit under `max_bundle_execution_gas` is bundled alone, with `tx.gas = 2^24 + R`. A contract deployment near the EIP-170 limit is the main example: it needs about 38M of state gas. The transaction's state-gas reservoir is then exactly `R`, which pays for the op's state; the EntryPoint does not see that gas, so the op pays for it through PVG. `StateGasMode::{Metered, Reservoir}` names the two modes.
+An op whose execution plus state gas does not fit under `max_bundle_execution_gas` is bundled alone, with `tx.gas = 2^24 + R`. A contract deployment near the EIP-170 limit is the main example: it needs about 38M of state gas. The transaction's state-gas reservoir is then exactly `R`, which pays for the op's state; the EntryPoint does not see that gas, so the op pays for it through PVG. Every other op is metered: its bundle stays within 2^24, so the EntryPoint charges its state gas within its gas limits, like execution gas.
 
 Reservoir mode only applies while Glamsterdam is active (`ChainSpec::reservoir_mode_enabled_at`), on v0.7+ entry points, and not to aggregated ops. Bundler-sponsored ops sign with PVG = 0, so their reservoir is found at admission (below). Measurements and the design are in `test/pvg-calibration/docs/reservoir-mode-plan.md`.
 

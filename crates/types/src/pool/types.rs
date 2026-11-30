@@ -15,7 +15,7 @@ use alloy_primitives::{Address, B256, U256};
 use rundler_utils::math;
 
 use crate::{
-    Entity, EntityType, PvgState, StakeInfo, StateGasMode, UserOperation, UserOperationPermissions,
+    Entity, EntityType, PvgState, StakeInfo, UserOperation, UserOperationPermissions,
     UserOperationVariant, ValidTimeRange, chain::ChainSpec, da::DAGasData, entity::EntityInfos,
 };
 
@@ -146,9 +146,15 @@ pub struct PoolOperation {
     pub perms: UserOperationPermissions,
     /// Whether the sender is a 7702 delegation
     pub sender_is_7702: bool,
-    /// The state-gas reservoir `R` this op is bundled with if it is in
-    /// [`StateGasMode::Reservoir`]: its preVerificationGas surplus over the metered requirement,
-    /// decided once at admission. `None` for a metered op.
+    /// The state-gas reservoir `R` this op is bundled with if it is in reservoir mode: its
+    /// preVerificationGas surplus over the metered requirement, decided once at admission. A
+    /// reservoir-mode op is bundled alone with `tx.gas = TX_MAX_GAS_LIMIT + R`, so its state gas
+    /// comes from the reservoir. The EntryPoint does not see that gas, so the op pays for it
+    /// through preVerificationGas, and its gas limits cover execution only.
+    ///
+    /// `None` for a metered op, whose bundle stays within
+    /// [`TX_MAX_GAS_LIMIT`](crate::TX_MAX_GAS_LIMIT): its state gas is charged within its
+    /// verification and call gas limits, and the EntryPoint meters it like execution gas.
     pub reservoir_gas: Option<u128>,
 }
 
@@ -196,15 +202,6 @@ impl PoolOperation {
             .underpriced_bundle_pct
             .map_or(required_pvg, |pct| math::percent_ceil(required_pvg, pct));
         required_pvg + self.reservoir_gas.unwrap_or(0)
-    }
-
-    /// How this op's EIP-8037 state gas is paid for
-    pub fn state_gas_mode(&self) -> StateGasMode {
-        if self.reservoir_gas.is_some() {
-            StateGasMode::Reservoir
-        } else {
-            StateGasMode::Metered
-        }
     }
 
     /// Returns true if the operation contains the given entity.

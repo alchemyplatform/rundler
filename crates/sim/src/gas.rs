@@ -25,8 +25,8 @@ use rundler_utils::guard_timer::CustomTimerGuard;
 use tracing::instrument;
 
 /// The smallest preVerificationGas surplus (PVG minus the metered requirement) that puts a user
-/// operation in [`StateGasMode::Reservoir`](rundler_types::StateGasMode): the least state gas
-/// that does not fit under `max_bundle_execution_gas` next to the op's own computation gas.
+/// operation in reservoir mode: the least state gas that does not fit under
+/// `max_bundle_execution_gas` next to the op's own computation gas.
 ///
 /// Estimation, admission and the builder all classify with this one function, so they cannot
 /// disagree about an op's mode. At least 1, so an op without state is never in reservoir mode.
