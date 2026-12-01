@@ -55,6 +55,22 @@ pub const EIP7702_INITCODE_MARKER: [u8; 20] = [
 // Placeholder for user operations that have invalid hashes due to structural issues
 const INVALID_HASH: B256 =
     b256!("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+// `paymasterAndData` starts with the paymaster's address and its two gas limits.
+const PAYMASTER_DATA_OFFSET: usize = 52;
+
+/// Error unpacking a packed user operation
+#[derive(Debug, thiserror::Error)]
+pub enum UnpackError {
+    /// The pre-verification gas doesn't fit in 128 bits
+    #[error("pre-verification gas: {0}")]
+    PreVerificationGas(#[from] FromUintError<u128>),
+    /// The init code is shorter than a factory address, and isn't the EIP-7702 marker
+    #[error("init code of {0} bytes is shorter than a factory address")]
+    InitCodeTooShort(usize),
+    /// `paymasterAndData` is shorter than the paymaster's address and gas limits
+    #[error("paymasterAndData of {0} bytes is shorter than its fixed fields")]
+    PaymasterAndDataTooShort(usize),
+}
 
 /// User Operation for Entry Point v0.7
 ///
@@ -855,7 +871,7 @@ impl<'a> UserOperationBuilder<'a> {
         chain_spec: &'a ChainSpec,
         entry_point_version: EntryPointVersion,
         eip7702_auth: Option<Eip7702Auth>,
-    ) -> Result<Self, FromUintError<u128>> {
+    ) -> Result<Self, UnpackError> {
         let mut builder = UserOperationBuilder::new(
             chain_spec,
             entry_point_version,
@@ -878,18 +894,32 @@ impl<'a> UserOperationBuilder<'a> {
         builder = builder.packed(puo.clone());
 
         if !puo.initCode.is_empty() {
-            let factory = Address::from_slice(&puo.initCode[..20]);
-            let factory_data = Bytes::from_iter(&puo.initCode[20..]);
+            let (factory, factory_data) = if puo.initCode.len() >= Address::len_bytes() {
+                (
+                    Address::from_slice(&puo.initCode[..Address::len_bytes()]),
+                    Bytes::from_iter(&puo.initCode[Address::len_bytes()..]),
+                )
+            } else if is_eip7702_init_code(&puo.initCode) {
+                (EIP7702_FACTORY_MARKER, Bytes::new())
+            } else {
+                return Err(UnpackError::InitCodeTooShort(puo.initCode.len()));
+            };
 
             builder = builder.factory(factory, factory_data);
         }
 
         if !puo.paymasterAndData.is_empty() {
+            if puo.paymasterAndData.len() < PAYMASTER_DATA_OFFSET {
+                return Err(UnpackError::PaymasterAndDataTooShort(
+                    puo.paymasterAndData.len(),
+                ));
+            }
             let paymaster = Address::from_slice(&puo.paymasterAndData[..20]);
             let paymaster_verification_gas_limit =
                 u128_from_be_slice(&puo.paymasterAndData[20..36]);
-            let paymaster_post_op_gas_limit = u128_from_be_slice(&puo.paymasterAndData[36..52]);
-            let paymaster_data = Bytes::from_iter(&puo.paymasterAndData[52..]);
+            let paymaster_post_op_gas_limit =
+                u128_from_be_slice(&puo.paymasterAndData[36..PAYMASTER_DATA_OFFSET]);
+            let paymaster_data = Bytes::from_iter(&puo.paymasterAndData[PAYMASTER_DATA_OFFSET..]);
 
             builder = builder.paymaster(
                 paymaster,
@@ -1237,6 +1267,20 @@ fn hash_packed_user_operation_v0_7(
     alloy_primitives::keccak256(encoded.abi_encode())
 }
 
+/// Returns true if entry point v0.8 and later read `init_code` as the EIP-7702 marker,
+/// optionally followed by data to initialize the account.
+///
+/// The entry point reads the first 20 bytes of the init code from calldata, so an init code
+/// of at least 2 bytes that is the start of the marker counts too: the zero padding after
+/// it in calldata supplies the rest.
+fn is_eip7702_init_code(init_code: &[u8]) -> bool {
+    match init_code.len() {
+        0 | 1 => false,
+        len if len < EIP7702_INITCODE_MARKER.len() => init_code == &EIP7702_INITCODE_MARKER[..len],
+        _ => init_code.starts_with(&EIP7702_INITCODE_MARKER),
+    }
+}
+
 fn hash_packed_user_operation_v0_8_plus(
     puo: PackedUserOperation,
     entry_point: Address,
@@ -1245,18 +1289,18 @@ fn hash_packed_user_operation_v0_8_plus(
 ) -> B256 {
     let mut puo_no_sig: PackedUserOperationNoSig = puo.into();
 
-    if puo_no_sig.initCode.starts_with(&EIP7702_INITCODE_MARKER) {
+    if is_eip7702_init_code(&puo_no_sig.initCode) {
         let Some(delegation_address) = delegation_address else {
             // We cannot calculate a valid hash without a delegation address
             return INVALID_HASH;
         };
 
-        puo_no_sig.initCode = [
-            delegation_address.as_ref(),
-            &puo_no_sig.initCode[EIP7702_INITCODE_MARKER.len()..],
-        ]
-        .concat()
-        .into();
+        // The entry point hashes the delegation address in place of the marker.
+        let init_data = puo_no_sig
+            .initCode
+            .get(EIP7702_INITCODE_MARKER.len()..)
+            .unwrap_or_default();
+        puo_no_sig.initCode = [delegation_address.as_ref(), init_data].concat().into();
     }
 
     // perform paymaster signature hash override
@@ -1547,15 +1591,61 @@ mod tests {
         let eip7702_auth = Eip7702Auth::new_dummy(cs.id, delegation_address);
 
         let hash = b256!("9173f293dd690650cbc32afe9d3f6fbfd1ae21a6a86222eceead32426073a065");
-        let uo = UserOperationBuilder::from_packed(
-            puo,
-            &cs,
-            EntryPointVersion::V0_8,
-            Some(eip7702_auth),
-        )
-        .unwrap()
-        .build();
-        assert_eq!(uo.hash(), hash);
+        // The entry point reads a shorter init code that starts the marker as the marker,
+        // and hashes it the same way.
+        let short_markers = [
+            Bytes::copy_from_slice(&EIP7702_INITCODE_MARKER[..2]),
+            Bytes::copy_from_slice(&EIP7702_INITCODE_MARKER[..19]),
+        ];
+        for init_code in [puo.initCode.clone()].into_iter().chain(short_markers) {
+            let uo = UserOperationBuilder::from_packed(
+                PackedUserOperation {
+                    initCode: init_code,
+                    ..puo.clone()
+                },
+                &cs,
+                EntryPointVersion::V0_8,
+                Some(eip7702_auth.clone()),
+            )
+            .unwrap()
+            .build();
+            assert_eq!(uo.hash(), hash);
+            assert_eq!(uo.factory(), Some(EIP7702_FACTORY_MARKER));
+        }
+    }
+
+    #[test]
+    fn test_from_packed_rejects_short_init_code_and_paymaster_data() {
+        let cs = ChainSpec::default();
+        let unpack = |puo: PackedUserOperation| {
+            UserOperationBuilder::from_packed(puo, &cs, EntryPointVersion::V0_8, None)
+        };
+
+        // Shorter than a factory address, and not the start of the EIP-7702 marker.
+        for init_code in [bytes!("77"), bytes!("7703"), Bytes::from(vec![0x11; 19])] {
+            let result = unpack(PackedUserOperation {
+                initCode: init_code,
+                ..Default::default()
+            });
+            assert!(matches!(result, Err(UnpackError::InitCodeTooShort(_))));
+        }
+
+        // Shorter than the paymaster's address and its two gas limits.
+        for len in [1, 20, PAYMASTER_DATA_OFFSET - 1] {
+            let result = unpack(PackedUserOperation {
+                paymasterAndData: Bytes::from(vec![0x11; len]),
+                ..Default::default()
+            });
+            assert!(matches!(
+                result,
+                Err(UnpackError::PaymasterAndDataTooShort(_))
+            ));
+        }
+        let result = unpack(PackedUserOperation {
+            paymasterAndData: Bytes::from(vec![0x11; PAYMASTER_DATA_OFFSET]),
+            ..Default::default()
+        });
+        assert!(result.is_ok());
     }
 
     #[test]

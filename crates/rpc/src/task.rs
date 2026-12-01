@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use futures_util::FutureExt;
@@ -30,6 +30,7 @@ use rundler_types::{
     EntryPointAbiVersion, EntryPointVersion, builder::Builder as BuilderT, chain::ChainSpec,
     pool::Pool as PoolT,
 };
+use tokio::sync::Semaphore;
 use tracing::info;
 
 use crate::{
@@ -37,7 +38,8 @@ use crate::{
     debug::{DebugApi, DebugApiServer},
     eth::{
         EntryPointRouteImpl, EntryPointRouter, EntryPointRouterBuilder, EthApi, EthApiServer,
-        EthApiSettings, UserOperationEventProviderV0_6, UserOperationEventProviderV0_7,
+        EthApiSettings, MAX_CONCURRENT_TRACE_LOOKUPS, UserOperationEventProviderV0_6,
+        UserOperationEventProviderV0_7,
     },
     health::{HealthChecker, SystemApiServer},
     permissions_middleware::PermissionsHeaderLayer,
@@ -113,6 +115,8 @@ where
         tracing::info!("Starting rpc server on {}", addr);
 
         let mut router_builder = EntryPointRouterBuilder::default();
+        // One semaphore for all entry points, so the limit holds for the whole server.
+        let trace_lookups = Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS));
 
         for ep_version in &self.args.enabled_entry_points {
             match ep_version.abi_version() {
@@ -139,6 +143,7 @@ where
                             self.args
                                 .eth_api_settings
                                 .user_operation_event_block_distance_fallback,
+                            trace_lookups.clone(),
                         ),
                     ));
                 }
@@ -168,6 +173,7 @@ where
                             self.args
                                 .eth_api_settings
                                 .user_operation_event_block_distance_fallback,
+                            trace_lookups.clone(),
                         ),
                     ));
                 }

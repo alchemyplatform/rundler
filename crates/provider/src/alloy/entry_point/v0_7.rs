@@ -11,6 +11,8 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
+use std::cell::OnceCell;
+
 use alloy_contract::Error as ContractError;
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, Bytes, U256};
@@ -28,6 +30,7 @@ use rundler_contracts::{
         GetEntryPointBalances, IAggregator,
         IEntryPoint::{
             FailedOp, FailedOpWithRevert, IEntryPointCalls, IEntryPointErrors, IEntryPointInstance,
+            handleAggregatedOpsCall, handleOpsCall,
         },
         IEntryPointSimulations::{
             self, ExecutionResult as ExecutionResultV0_7, IEntryPointSimulationsInstance,
@@ -718,12 +721,31 @@ pub fn decode_ops_from_calldata(
     calldata: &Bytes,
     tx_auth_list: &[Eip7702Auth],
 ) -> Vec<UserOpsPerAggregator<UserOperation>> {
+    let Some(ep_version) = chain_spec.entry_point_version(address) else {
+        return vec![];
+    };
+    if !super::handle_ops_calldata_is_compact::<handleOpsCall, handleAggregatedOpsCall>(calldata) {
+        return vec![];
+    }
     let entry_point_calls = match IEntryPointCalls::abi_decode(calldata) {
         Ok(entry_point_calls) => entry_point_calls,
         Err(_) => return vec![],
     };
-    let Some(ep_version) = chain_spec.entry_point_version(address) else {
-        return vec![];
+
+    // Recovering an authorization's signer is slow, so recover each one once, the first
+    // time an operation needs it, rather than once per operation.
+    let authorities = OnceCell::new();
+    let sender_auth = |sender: Address| {
+        authorities
+            .get_or_init(|| {
+                tx_auth_list
+                    .iter()
+                    .filter_map(|auth| Some((auth.recover_authority().ok()?, auth)))
+                    .collect::<Vec<_>>()
+            })
+            .iter()
+            .find(|(authority, _)| *authority == sender)
+            .map(|(_, auth)| (*auth).clone())
     };
 
     match entry_point_calls {
@@ -732,10 +754,7 @@ pub fn decode_ops_from_calldata(
                 .ops
                 .into_iter()
                 .filter_map(|op| {
-                    let maybe_auth = tx_auth_list
-                        .iter()
-                        .find(|auth| auth.recover_authority().is_ok_and(|addr| addr == op.sender))
-                        .cloned();
+                    let maybe_auth = sender_auth(op.sender);
 
                     UserOperationBuilder::from_packed(op, chain_spec, ep_version, maybe_auth)
                         .ok()
@@ -758,12 +777,7 @@ pub fn decode_ops_from_calldata(
                         .userOps
                         .into_iter()
                         .filter_map(|op| {
-                            let maybe_auth = tx_auth_list
-                                .iter()
-                                .find(|auth| {
-                                    auth.recover_authority().is_ok_and(|addr| addr == op.sender)
-                                })
-                                .cloned();
+                            let maybe_auth = sender_auth(op.sender);
 
                             UserOperationBuilder::from_packed(
                                 op, chain_spec, ep_version, maybe_auth,

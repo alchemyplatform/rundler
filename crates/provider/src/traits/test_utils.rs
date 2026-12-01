@@ -16,7 +16,7 @@ use alloy_rpc_types_eth::{
     BlockId, BlockNumberOrTag, FeeHistory, Filter, Log, state::StateOverride,
 };
 use alloy_rpc_types_trace::geth::{
-    GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
+    CallFrame, GethDebugTracingCallOptions, GethDebugTracingOptions, GethTrace,
 };
 use rundler_contracts::utils::GetGasUsed::GasUsedResult;
 use rundler_types::{
@@ -84,11 +84,11 @@ mockall::mock! {
             tx: TxHash,
         ) -> ProviderResult<Option<TransactionReceipt>>;
 
-        async fn debug_trace_transaction(
+        async fn debug_trace_transaction_call(
             &self,
             tx_hash: TxHash,
             trace_options: GethDebugTracingOptions,
-        ) -> ProviderResult<GethTrace>;
+        ) -> ProviderResult<CallFrame>;
 
         async fn debug_trace_call(
             &self,

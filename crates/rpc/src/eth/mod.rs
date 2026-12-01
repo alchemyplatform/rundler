@@ -21,8 +21,8 @@ mod error;
 pub(crate) use error::{EthResult, EthRpcError};
 mod events;
 pub(crate) use events::{
-    EventBlockOptions, ResolvedEventBlockOptions, UserOperationEventProviderV0_6,
-    UserOperationEventProviderV0_7,
+    EventBlockOptions, MAX_CONCURRENT_TRACE_LOOKUPS, ResolvedEventBlockOptions,
+    UserOperationEventProviderV0_6, UserOperationEventProviderV0_7,
 };
 mod server;
 
