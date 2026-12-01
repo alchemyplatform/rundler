@@ -1053,6 +1053,34 @@ mod tests {
     }
 
     #[test]
+    fn test_unexpected_response_becomes_internal_error() {
+        let proto_error: ProtoMempoolError = PoolError::UnexpectedResponse.into();
+        let error: PoolError = proto_error.try_into().unwrap();
+        match error {
+            PoolError::MempoolError(MempoolError::Other(e)) => {
+                assert_eq!(e.to_string(), "unexpected response from pool server")
+            }
+            _ => panic!("wrong error type: {error:?}"),
+        }
+    }
+
+    #[test]
+    fn test_aggregator_error() {
+        let error = MempoolError::AggregatorError(
+            "Error validating signature: ValidationReverted(0xdeadbeef)".to_string(),
+        );
+        let proto_error: ProtoMempoolError = error.into();
+        let error2 = proto_error.try_into().unwrap();
+        match error2 {
+            MempoolError::AggregatorError(reason) => assert_eq!(
+                reason,
+                "Error validating signature: ValidationReverted(0xdeadbeef)"
+            ),
+            _ => panic!("wrong error type"),
+        }
+    }
+
+    #[test]
     fn test_precheck_error() {
         let error = MempoolError::PrecheckViolation(PrecheckViolation::SenderFundsTooLow(
             U256::ZERO,

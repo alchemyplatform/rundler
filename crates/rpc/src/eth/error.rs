@@ -605,6 +605,8 @@ mod tests {
 
     #[test]
     fn test_internal_pool_errors_return_generic_message() {
+        let aggregator_provider_error =
+            || anyhow::anyhow!("Error validating signature: Provider error: {UPSTREAM_ERROR}");
         for error in [
             to_rpc_error(PoolError::Other(anyhow::anyhow!(UPSTREAM_ERROR))),
             to_rpc_error(MempoolError::Other(anyhow::anyhow!(UPSTREAM_ERROR))),
@@ -612,9 +614,35 @@ mod tests {
             to_rpc_error(PoolError::MempoolError(MempoolError::Other(
                 anyhow::anyhow!(UPSTREAM_ERROR),
             ))),
+            to_rpc_error(PoolError::Other(aggregator_provider_error())),
+            to_rpc_error(PoolError::MempoolError(MempoolError::Other(
+                aggregator_provider_error(),
+            ))),
+            // A remote pool returns an unexpected response as an internal error
+            to_rpc_error(PoolError::MempoolError(MempoolError::Other(
+                anyhow::anyhow!("unexpected response from pool server"),
+            ))),
         ] {
             assert_eq!(error.code(), INTERNAL_ERROR_CODE);
             assert_eq!(error.message(), "internal error: pool error");
+            assert!(error.data().is_none());
+        }
+    }
+
+    #[test]
+    fn test_aggregator_rejection_keeps_reason() {
+        let reason = "Error validating signature: ValidationReverted(0xdeadbeef)";
+        for error in [
+            to_rpc_error(MempoolError::AggregatorError(reason.to_string())),
+            to_rpc_error(PoolError::MempoolError(MempoolError::AggregatorError(
+                reason.to_string(),
+            ))),
+        ] {
+            assert_eq!(error.code(), SIGNATURE_CHECK_FAILED_CODE);
+            assert_eq!(
+                error.message(),
+                format!("signature aggregator error: {reason}")
+            );
         }
     }
 

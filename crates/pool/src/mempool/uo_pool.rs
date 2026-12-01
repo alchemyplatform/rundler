@@ -28,6 +28,7 @@ use rundler_sim::{MempoolConfig, Prechecker, Simulator};
 use rundler_types::{
     Entity, EntityUpdate, EntityUpdateType, EntryPointVersion, GasFees, UserOperation,
     UserOperationId, UserOperationPermissions, UserOperationVariant,
+    aggregator::SignatureAggregatorError,
     entry_point_metrics::{self, AaErrorStage},
     pool::{
         BundleOutcome, MempoolError, PaymasterMetadata, PoolOperation, PoolOperationStatus,
@@ -636,6 +637,13 @@ where
 
             let signature = match agg.validate_user_op_signature(&op).await {
                 Ok(sig) => sig,
+                // A provider failure is not a rejection of the operation, and its text can
+                // include upstream request details, so it is reported as an internal error.
+                Err(e @ SignatureAggregatorError::ProviderError(_)) => {
+                    return Err(MempoolError::Other(anyhow::anyhow!(
+                        "Error validating signature: {e}"
+                    )));
+                }
                 Err(e) => {
                     return Err(MempoolError::AggregatorError(format!(
                         "Error validating signature: {:?}",
@@ -2508,8 +2516,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_aggregator_fail() {
+    async fn add_op_with_failing_aggregator(
+        error: fn() -> SignatureAggregatorError,
+    ) -> MempoolError {
         let mut config = default_config();
         let agg_address = Address::random();
 
@@ -2517,7 +2526,7 @@ mod tests {
         agg.expect_address().return_const(agg_address);
         agg.expect_costs().return_const(AggregatorCosts::default());
         agg.expect_validate_user_op_signature()
-            .returning(move |_| Err(SignatureAggregatorError::ValidationReverted(Bytes::new())));
+            .returning(move |_| Err(error()));
 
         let mut registry = ContractRegistry::<Arc<dyn SignatureAggregator>>::default();
         registry.register(agg_address, Arc::new(agg));
@@ -2530,13 +2539,54 @@ mod tests {
 
         let ops = vec![op.clone()];
         let pool = create_pool_with_config(config, ops);
-        let err = pool
-            .add_operation(OperationOrigin::Local, op.op, default_perms())
+        pool.add_operation(OperationOrigin::Local, op.op, default_perms())
             .await
             .err()
-            .unwrap();
+            .unwrap()
+    }
 
-        assert!(matches!(err, MempoolError::AggregatorError(_)));
+    #[tokio::test]
+    async fn test_aggregator_fail() {
+        let err = add_op_with_failing_aggregator(|| {
+            SignatureAggregatorError::ValidationReverted(bytes!("deadbeef"))
+        })
+        .await;
+
+        let MempoolError::AggregatorError(reason) = err else {
+            panic!("expected aggregator error, got {err:?}");
+        };
+        assert!(
+            reason.contains("ValidationReverted(0xdeadbeef)"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_aggregator_invalid_user_operation() {
+        let err = add_op_with_failing_aggregator(|| {
+            SignatureAggregatorError::InvalidUserOperation("bad signature length".to_string())
+        })
+        .await;
+
+        let MempoolError::AggregatorError(reason) = err else {
+            panic!("expected aggregator error, got {err:?}");
+        };
+        assert!(reason.contains("bad signature length"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn test_aggregator_provider_error_is_internal() {
+        let err = add_op_with_failing_aggregator(|| {
+            SignatureAggregatorError::ProviderError(
+                "error sending request for url (http://node.example/v2/path)".to_string(),
+            )
+        })
+        .await;
+
+        let MempoolError::Other(e) = err else {
+            panic!("expected internal error, got {err:?}");
+        };
+        assert!(e.to_string().contains("http://node.example/v2/path"));
     }
 
     #[tokio::test]
