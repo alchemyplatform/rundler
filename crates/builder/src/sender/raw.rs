@@ -149,13 +149,18 @@ mod tests {
                 false,
                 chain_spec_with_internal_error_terminal(internal_rpc_error_is_terminal),
             );
-            assert!(matches!(
-                sender.map_provider_error(rpc_error_response(
-                    -32000,
-                    "Transaction rejected by chain policy"
-                )),
-                TxSenderError::TerminalRpcError { .. }
-            ));
+            for message in [
+                "Transaction rejected by chain policy",
+                "Transaction rejected by chain policy: blocked address",
+            ] {
+                assert!(
+                    matches!(
+                        sender.map_provider_error(rpc_error_response(-32000, message)),
+                        TxSenderError::TerminalRpcError { .. }
+                    ),
+                    "message: {message}"
+                );
+            }
         }
     }
 

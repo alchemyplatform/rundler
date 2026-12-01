@@ -83,8 +83,8 @@ pub(crate) enum TxSenderError {
     ///
     /// Produced by [`TxSenderError::promote_terminal_error`] for `-32000: internal
     /// error` on chains with `ChainSpec::internal_rpc_error_is_terminal`,
-    /// unconditionally for `-32000: Transaction rejected by chain policy`
-    /// (Robinhood's unambiguous wording for the same rejection, unlike the
+    /// unconditionally for `-32000` messages starting with `Transaction rejected
+    /// by chain policy` (unambiguous wording for the same rejection, unlike the
     /// generic "internal error"), and unconditionally for any message containing
     /// `transaction type not supported` (the node cannot decode the transaction
     /// envelope at all), and for `-32100: transaction rejected` on chains with
@@ -224,9 +224,16 @@ fn is_terminal_rejection(message: &str, code: i64, chain_spec: &ChainSpec) -> bo
         return false;
     }
 
-    // Robinhood's unambiguous wording for a policy rejection. No chain
-    // legitimately emits this phrase for a transient condition.
-    if trimmed.eq_ignore_ascii_case("Transaction rejected by chain policy") {
+    // The policy rejection from Arbitrum Nitro chains with sequencer
+    // transaction filtering. No chain legitimately emits this phrase for a
+    // transient condition. Prefix-matched because the node may append the
+    // reason ("Transaction rejected by chain policy: blocked address").
+    const CHAIN_POLICY_REJECTION: &str = "Transaction rejected by chain policy";
+    if trimmed
+        .as_bytes()
+        .get(..CHAIN_POLICY_REJECTION.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CHAIN_POLICY_REJECTION.as_bytes()))
+    {
         return true;
     }
 
@@ -684,16 +691,28 @@ mod tests {
 
     #[test]
     fn promotes_chain_policy_rejection_to_terminal() {
-        let error = TxSenderError::UnrecognizedRpc {
-            code: -32000,
-            message: " transaction rejected by chain policy ".to_string(),
-        }
-        .promote_terminal_error(&ChainSpec::default());
+        // Prefix-matched: Nitro may append the reason after the phrase.
+        let cases = [
+            "Transaction rejected by chain policy",
+            "Transaction rejected by chain policy: blocked address",
+            "TRANSACTION REJECTED BY CHAIN POLICY: blocked address",
+            " transaction rejected by chain policy ",
+            "\n Transaction rejected by chain policy: blocked address \t",
+        ];
 
-        assert!(matches!(
-            error,
-            TxSenderError::TerminalRpcError { code: -32000, .. }
-        ));
+        for message in cases {
+            let error = TxSenderError::UnrecognizedRpc {
+                code: -32000,
+                message: message.to_string(),
+            }
+            .promote_terminal_error(&ChainSpec::default());
+
+            assert!(
+                matches!(error, TxSenderError::TerminalRpcError { code: -32000, .. }),
+                "message: {message}"
+            );
+            assert_eq!(error.classify(), RpcOutcomeClass::Terminal);
+        }
     }
 
     #[test]
@@ -806,8 +825,25 @@ mod tests {
                 message: "Transaction rejected by chain policy".to_string(),
             },
             TxSenderError::UnrecognizedRpc {
+                code: -32603,
+                message: "Transaction rejected by chain policy: blocked address".to_string(),
+            },
+            TxSenderError::UnrecognizedRpc {
                 code: -32000,
                 message: "internal error".to_string(),
+            },
+            TxSenderError::UnrecognizedRpc {
+                code: -32000,
+                message: "Transaction rejected by chain".to_string(),
+            },
+            TxSenderError::UnrecognizedRpc {
+                code: -32000,
+                message: "upstream error: Transaction rejected by chain policy".to_string(),
+            },
+            // A multi-byte character straddling the prefix length.
+            TxSenderError::UnrecognizedRpc {
+                code: -32000,
+                message: "Transaction rejected by chain polic\u{e9}: blocked address".to_string(),
             },
             TxSenderError::SenderUnavailable(anyhow::anyhow!(
                 "Transaction rejected by chain policy"
