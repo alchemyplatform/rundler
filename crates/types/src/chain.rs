@@ -705,8 +705,8 @@ impl ChainSpec {
         }
     }
 
-    /// True if user operations may use [`StateGasMode::Reservoir`](crate::StateGasMode) in a
-    /// block with the given timestamp, i.e. once Glamsterdam (EIP-8037) is active.
+    /// True if user operations may use reservoir mode in a block with the given timestamp, i.e.
+    /// once Glamsterdam (EIP-8037) is active.
     ///
     /// False on a spec from [`ChainSpec::for_bundle_inclusion_after`] taken before activation,
     /// so an op that may be included on either side of the fork stays metered.
