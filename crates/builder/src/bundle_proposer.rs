@@ -371,7 +371,7 @@ where
                 // If a previous bundle condition was not met, check each of
                 // the conditions again to ensure they are met, rejecting OPs if they are not.
                 if condition_not_met {
-                    self.check_conditions_met(&mut context).await?;
+                    self.check_conditions_met(&mut context).await;
                     if context.is_empty() {
                         break;
                     }
@@ -1146,32 +1146,29 @@ where
         context
     }
 
-    async fn check_conditions_met(
-        &self,
-        context: &mut ProposalContext<EP::UO>,
-    ) -> anyhow::Result<()> {
+    async fn check_conditions_met(&self, context: &mut ProposalContext<EP::UO>) {
         let futs = context
             .iter_ops_with_simulations()
-            .enumerate()
-            .map(|(i, op)| async move {
+            .map(|op| async move {
                 self.check_op_conditions_met(&op.simulation.expected_storage)
                     .await
-                    .map(|reason| (i, reason))
+                    .map(|reason| (op.op.hash(), reason))
             })
             .collect::<Vec<_>>();
 
         let to_reject = future::join_all(futs).await.into_iter().flatten();
 
-        for (index, reason) in to_reject {
-            self.emit(BuilderEvent::rejected_op(
-                self.builder_tag.clone(),
-                context.get_op_at(index)?.op.hash(),
-                OpRejectionReason::ConditionNotMet(reason),
-            ));
-            self.reject_index(context, index, false).await;
+        // Rejecting an op shifts the indices of the ops after it, so look each
+        // op up by hash at the time it is rejected.
+        for (hash, reason) in to_reject {
+            if self.reject_hash(context, hash).await {
+                self.emit(BuilderEvent::rejected_op(
+                    self.builder_tag.clone(),
+                    hash,
+                    OpRejectionReason::ConditionNotMet(reason),
+                ));
+            }
         }
-
-        Ok(())
     }
 
     async fn check_op_conditions_met(
@@ -2475,6 +2472,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::emit::BuilderEventKind;
 
     #[tokio::test]
     async fn test_singleton_valid_bundle() {
@@ -4110,6 +4108,120 @@ mod tests {
 
         assert!(bundle.ops_per_aggregator.is_empty());
         assert_eq!(bundle.rejected_ops, vec![op]);
+    }
+
+    #[tokio::test]
+    async fn test_condition_not_met_rejects_only_failing_ops() {
+        let ops = (1..=4)
+            .map(|n| op_with_sender(address(n)))
+            .collect::<Vec<_>>();
+        let passes = [false, true, false, true];
+
+        let mut provider = MockEvmProvider::new();
+        let mut context = ProposalContext::new(address(124));
+        for (i, (op, passes)) in ops.iter().zip(passes).enumerate() {
+            let storage_address = address(100 + i as u8);
+            let mut expected_storage = ExpectedStorage::default();
+            expected_storage.insert(storage_address, U256::ZERO, U256::ZERO);
+            let actual = if passes {
+                B256::ZERO
+            } else {
+                B256::with_last_byte(1)
+            };
+            provider
+                .expect_batch_get_storage_at()
+                .withf(move |a, _| *a == storage_address)
+                .returning(move |_, _| Ok(vec![actual]));
+
+            context
+                .bundle_expected_storage
+                .add(&expected_storage)
+                .unwrap();
+            context
+                .groups_by_aggregator
+                .entry(Address::ZERO)
+                .or_default()
+                .ops_with_simulations
+                .push(OpWithSimulation {
+                    op: op.clone(),
+                    simulation: SimulationResult {
+                        expected_storage,
+                        ..Default::default()
+                    },
+                    sponsored_da_gas: 0,
+                });
+        }
+
+        let chain_spec = ChainSpec::default();
+        let mut entry_point = MockEntryPointV0_6::new();
+        entry_point
+            .expect_address()
+            .return_const(chain_spec.entry_point_address_v0_6);
+        let (event_sender, mut event_receiver) = broadcast::channel(16);
+        let proposer = BundleProposerImpl::new(
+            "test".to_string(),
+            ProvidersWithEntryPoint::new(
+                Arc::new(provider),
+                Arc::new(entry_point),
+                None::<Arc<MockDAGasOracleSync>>,
+                Arc::new(MockFeeEstimator::new()),
+            ),
+            BundleProposerProviders::new(MockSimulator::new()),
+            Settings {
+                chain_spec,
+                target_bundle_gas: 10_000_000,
+                max_bundle_gas: 25_000_000,
+                da_gas_tracking_enabled: false,
+                max_expected_storage_slots: MAX_EXPECTED_STORAGE_SLOTS,
+                verification_gas_limit_efficiency_reject_threshold: 0.5,
+                submission_proxy: None,
+            },
+            event_sender,
+        );
+
+        proposer.check_conditions_met(&mut context).await;
+
+        let expected_rejected = vec![ops[0].clone(), ops[2].clone()];
+        assert_eq!(
+            context.iter_ops().cloned().collect::<Vec<_>>(),
+            vec![ops[1].clone(), ops[3].clone()]
+        );
+        assert_eq!(
+            context
+                .rejected_ops
+                .iter()
+                .map(|(op, _)| op.clone())
+                .collect::<Vec<_>>(),
+            expected_rejected
+        );
+        assert_eq!(
+            context
+                .bundle_expected_storage
+                .inner
+                .0
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![address(101), address(103)]
+        );
+
+        let mut rejected_hashes = vec![];
+        while let Ok(event) = event_receiver.try_recv() {
+            if let BuilderEventKind::RejectedOp {
+                op_hash,
+                reason: OpRejectionReason::ConditionNotMet(_),
+            } = event.event.kind
+            {
+                rejected_hashes.push(op_hash);
+            }
+        }
+        assert_eq!(
+            rejected_hashes,
+            expected_rejected
+                .iter()
+                .map(|op| op.hash())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]
