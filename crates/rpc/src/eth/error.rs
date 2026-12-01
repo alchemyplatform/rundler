@@ -284,7 +284,7 @@ impl From<PoolError> for EthRpcError {
             PoolError::UnexpectedResponse => {
                 Self::Internal(anyhow::anyhow!("unexpected response from pool server"))
             }
-            PoolError::Other(e) => Self::Internal(e),
+            PoolError::Other(e) => internal_pool_error(e),
         }
     }
 }
@@ -292,7 +292,7 @@ impl From<PoolError> for EthRpcError {
 impl From<MempoolError> for EthRpcError {
     fn from(value: MempoolError) -> Self {
         match value {
-            MempoolError::Other(e) => Self::Internal(e),
+            MempoolError::Other(e) => internal_pool_error(e),
             MempoolError::OperationAlreadyKnown => Self::OperationAlreadyKnown,
             MempoolError::ReplacementUnderpriced(priority_fee, fee) => {
                 Self::ReplacementUnderpriced(ReplacementUnderpricedData::new(priority_fee, fee))
@@ -328,6 +328,13 @@ impl From<MempoolError> for EthRpcError {
             | MempoolError::EIPNotSupported(_) => Self::InvalidParams(value.to_string()),
         }
     }
+}
+
+// Internal pool errors can carry details of the pool's own upstream requests,
+// so log them in full and return a generic message.
+fn internal_pool_error(error: anyhow::Error) -> EthRpcError {
+    tracing::error!("pool error: {error:#}");
+    EthRpcError::Internal(anyhow::anyhow!("internal error: pool error"))
 }
 
 impl From<PrecheckViolation> for EthRpcError {
@@ -582,5 +589,59 @@ impl From<GasEstimationError> for EthRpcError {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UPSTREAM_ERROR: &str =
+        "RPC Error: error sending request for url (http://node.example/v2/path)";
+
+    fn to_rpc_error(error: impl Into<EthRpcError>) -> ErrorObjectOwned {
+        ErrorObjectOwned::from(error.into())
+    }
+
+    #[test]
+    fn test_internal_pool_errors_return_generic_message() {
+        for error in [
+            to_rpc_error(PoolError::Other(anyhow::anyhow!(UPSTREAM_ERROR))),
+            to_rpc_error(MempoolError::Other(anyhow::anyhow!(UPSTREAM_ERROR))),
+            // A remote pool returns internal errors as mempool errors
+            to_rpc_error(PoolError::MempoolError(MempoolError::Other(
+                anyhow::anyhow!(UPSTREAM_ERROR),
+            ))),
+        ] {
+            assert_eq!(error.code(), INTERNAL_ERROR_CODE);
+            assert_eq!(error.message(), "internal error: pool error");
+        }
+    }
+
+    #[test]
+    fn test_specific_pool_errors_keep_their_messages() {
+        let error = to_rpc_error(PoolError::MempoolError(MempoolError::OperationAlreadyKnown));
+        assert_eq!(error.code(), INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "already known");
+
+        let error = to_rpc_error(MempoolError::DiscardedOnInsert);
+        assert_eq!(error.code(), INVALID_PARAMS_CODE);
+        assert_eq!(
+            error.message(),
+            "operation rejected by mempool: discarded on insert"
+        );
+
+        let error = to_rpc_error(MempoolError::SimulationViolation(
+            SimulationViolation::InvalidSignature,
+        ));
+        assert_eq!(error.code(), SIGNATURE_CHECK_FAILED_CODE);
+        assert_eq!(
+            error.message(),
+            "Invalid UserOp signature or paymaster signature"
+        );
+
+        let error = to_rpc_error(PoolError::UnexpectedResponse);
+        assert_eq!(error.code(), INTERNAL_ERROR_CODE);
+        assert_eq!(error.message(), "unexpected response from pool server");
     }
 }
