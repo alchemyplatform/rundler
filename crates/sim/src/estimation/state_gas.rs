@@ -222,7 +222,7 @@ mod tests {
     #[tokio::test]
     async fn least_passing_stops_at_errors() {
         let result = least_passing(0, 75_000_000, |_| async {
-            Err::<bool, _>(anyhow::anyhow!("trace failed"))
+            Err::<bool, _>(anyhow::anyhow!("simulation failed"))
         })
         .await;
         assert!(result.is_err());

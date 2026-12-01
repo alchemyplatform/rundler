@@ -771,7 +771,8 @@ where
             }
         };
 
-        let sponsorship_pvg = op.uo.required_pre_verification_gas(
+        // A reservoir-mode op's PVG must still pay for its reservoir as well.
+        let required_pvg = op.required_pvg_to_bundle(
             chain_spec,
             bundle_size,
             required_da_gas,
@@ -781,16 +782,6 @@ where
             ),
             &pvg_state,
         );
-
-        let required_pvg = op
-            .perms
-            .underpriced_bundle_pct
-            .map_or(sponsorship_pvg, |pct| {
-                math::percent_ceil(sponsorship_pvg, pct)
-            });
-        // A reservoir-mode op's PVG must still pay for its reservoir as well. The discount above
-        // never applies to the reservoir.
-        let required_pvg = required_pvg + op.reservoir_gas.unwrap_or(0);
 
         if op.uo.pre_verification_gas() < required_pvg && op.perms.bundler_sponsorship.is_none() {
             self.emit(BuilderEvent::skipped_op(
@@ -1082,19 +1073,11 @@ where
                 .entry(op.aggregator().unwrap_or(Address::ZERO))
                 .or_default()
                 .ops_with_simulations
-                .push(OpWithSimulation {
-                    op: op.clone().into(),
-                    simulation: simulation.clone(),
-                    sponsored_da_gas: po.sponsored_da_gas,
-                    state_gas: po.state_gas,
-                    reservoir_gas: po.op.reservoir_gas,
-                    sponsorship_max_cost: po
-                        .op
-                        .perms
-                        .bundler_sponsorship
-                        .as_ref()
-                        .map(|sponsorship| sponsorship.max_cost),
-                });
+                .push(OpWithSimulation::new(
+                    op.clone().into(),
+                    simulation.clone(),
+                    &po,
+                ));
 
             // Limit by max bundle computation gas (excluding DA gas)
             let bundle_computation_gas_limit =
@@ -1201,19 +1184,7 @@ where
                 .entry(op.aggregator().unwrap_or(Address::ZERO))
                 .or_default()
                 .ops_with_simulations
-                .push(OpWithSimulation {
-                    op: op.into(),
-                    simulation,
-                    sponsored_da_gas: po.sponsored_da_gas,
-                    state_gas: po.state_gas,
-                    reservoir_gas: po.op.reservoir_gas,
-                    sponsorship_max_cost: po
-                        .op
-                        .perms
-                        .bundler_sponsorship
-                        .as_ref()
-                        .map(|sponsorship| sponsorship.max_cost),
-                });
+                .push(OpWithSimulation::new(op.into(), simulation, &po));
         }
 
         for paymaster in paymasters_to_reject {
@@ -2100,6 +2071,25 @@ struct OpWithSimulation<UO> {
     reservoir_gas: Option<u128>,
     /// The bundler sponsorship's max cost, if the op is bundler-sponsored
     sponsorship_max_cost: Option<U256>,
+}
+
+impl<UO> OpWithSimulation<UO> {
+    /// `op` with its `simulation`, and the gas and sponsorship data of its pool op `po`.
+    fn new(op: UO, simulation: SimulationResult, po: &PoolOperationWithSponsoredDAGas) -> Self {
+        Self {
+            op,
+            simulation,
+            sponsored_da_gas: po.sponsored_da_gas,
+            state_gas: po.state_gas,
+            reservoir_gas: po.op.reservoir_gas,
+            sponsorship_max_cost: po
+                .op
+                .perms
+                .bundler_sponsorship
+                .as_ref()
+                .map(|sponsorship| sponsorship.max_cost),
+        }
+    }
 }
 
 /// A struct used internally to represent the current state of a proposed bundle

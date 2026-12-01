@@ -97,7 +97,7 @@ pub enum SponsoredReservoirError {
     /// The most reservoir searches are already running: retryable
     #[error("too many reservoir searches are running")]
     Busy,
-    /// The run without a reservoir, or the search, ran past `reservoir_trace_timeout`: retryable
+    /// The run without a reservoir, or the search, ran past `reservoir_simulation_timeout`: retryable
     #[error("the reservoir search timed out")]
     TimedOut,
     /// The node's `eth_simulateV1` gives calls no state-gas reservoir, so a reservoir cannot be
@@ -130,7 +130,7 @@ pub struct ReservoirEstimator<P, E> {
     entry_point: E,
     settings: Settings,
     metrics: Metrics,
-    /// Bounds the reservoir searches running at once (each traces at up to the node's gas cap)
+    /// Bounds the reservoir searches running at once (each simulates at up to the node's gas cap)
     reservoir_permits: Arc<Semaphore>,
     /// Bounds admission's reservoir searches for bundler-sponsored ops running at once
     sponsored_permits: Arc<Semaphore>,
@@ -204,7 +204,7 @@ where
     /// least `R` the op runs with at the most call gas, and the search at that `R`. VGL stays
     /// the metered estimate, and PVG pays for all of `R`, as the bundle's reservoir is the PVG
     /// surplus: state the reservoir pays is not metered by the entry point. See
-    /// `test/pvg-calibration/docs/reservoir-mode-plan.md`.
+    /// `docs/architecture/glamsterdam_pvg.md`.
     #[instrument(skip_all)]
     pub(super) async fn estimate_reservoir_mode(
         &self,
@@ -217,8 +217,8 @@ where
             return Err(metered_error);
         };
 
-        let _timer = CustomTimerGuard::new(self.metrics.reservoir_trace_ms.clone());
-        let deadline = tokio::time::Instant::now() + self.settings.reservoir_trace_timeout;
+        let _timer = CustomTimerGuard::new(self.metrics.reservoir_estimation_ms.clone());
+        let deadline = tokio::time::Instant::now() + self.settings.reservoir_simulation_timeout;
         let measured = tokio::time::timeout_at(deadline, self.simulate_state_gas(&args)).await;
         let state_gas = match measured {
             Ok(Ok(Some(state_gas))) => state_gas,
@@ -602,7 +602,7 @@ where
     ///
     /// Approximate, and only a starting point for the searches, which run the op at the reservoir
     /// and limits it gets: refunds (e.g. for cleared slots) lower the gas used, so `S` errs low
-    /// for an op that clears state. On Sepolia it is within about 5,000 above the traced `S`
+    /// for an op that clears state. On Sepolia it is within about 5,000 above the exact `S`
     /// otherwise. `None` if the op fails even with the most reservoir and call gas.
     async fn simulate_state_gas(&self, args: &ReservoirArgs<'_>) -> anyhow::Result<Option<u128>> {
         let call_gas_limit = self.reservoir_max_call_gas(args);
@@ -780,7 +780,7 @@ where
     /// the simulations estimation runs. The op is first run without a reservoir, and only if it
     /// fails is one searched for, from its net state gas up to `max_reservoir_gas`, at the call
     /// gas limit the op was signed with. Both the run without a reservoir and the search are
-    /// bounded by `reservoir_trace_timeout`, but only the search takes a permit, so an op that
+    /// bounded by `reservoir_simulation_timeout`, but only the search takes a permit, so an op that
     /// runs metered is not turned away as busy.
     ///
     /// Unlike a paying op's, the reservoir is not padded up to the reservoir threshold: that
@@ -815,7 +815,7 @@ where
         // cap for every sponsored op, but without a permit: an op that runs metered is not turned
         // away as busy.
         let metered = tokio::time::timeout(
-            self.settings.reservoir_trace_timeout,
+            self.settings.reservoir_simulation_timeout,
             self.reservoir_op_succeeds(&args, 0, op.call_gas_limit()),
         )
         .await
@@ -832,8 +832,8 @@ where
             self.metrics.sponsored_reservoir_busy.increment(1);
             return Err(SponsoredReservoirError::Busy);
         };
-        let _timer = CustomTimerGuard::new(self.metrics.sponsored_reservoir_trace_ms.clone());
-        let deadline = tokio::time::Instant::now() + self.settings.reservoir_trace_timeout;
+        let _timer = CustomTimerGuard::new(self.metrics.sponsored_reservoir_search_ms.clone());
+        let deadline = tokio::time::Instant::now() + self.settings.reservoir_simulation_timeout;
         let searched = tokio::time::timeout_at(deadline, self.search_sponsored_reservoir(&args))
             .await
             .map_err(|_| {

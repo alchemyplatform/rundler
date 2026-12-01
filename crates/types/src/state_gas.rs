@@ -11,26 +11,10 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-//! EIP-8037 state gas: how a user operation's state gas is paid for.
-
-use serde::{Deserialize, Serialize};
+//! EIP-8037 state gas.
 
 /// EIP-7825 `TX_MAX_GAS_LIMIT`: the most execution gas a transaction can use.
 ///
 /// Under EIP-8037, transaction gas above this limit becomes the state-gas reservoir, which state
 /// charges draw from first and which `gasleft()` does not see.
 pub const TX_MAX_GAS_LIMIT: u64 = 1 << 24;
-
-/// How a user operation's EIP-8037 state gas is paid for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StateGasMode {
-    /// The bundle transaction stays within [`TX_MAX_GAS_LIMIT`], so the reservoir is empty: state
-    /// gas is charged within the op's verification and call gas limits, and the EntryPoint
-    /// meters it like execution gas.
-    #[default]
-    Metered,
-    /// The op is bundled alone with `tx.gas = TX_MAX_GAS_LIMIT + S`, so its state gas `S` comes
-    /// from the reservoir. The EntryPoint does not see it, so the op pays for it through
-    /// preVerificationGas, and its gas limits cover execution only.
-    Reservoir,
-}
