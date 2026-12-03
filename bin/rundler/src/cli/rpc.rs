@@ -13,7 +13,6 @@
 
 use std::time::Duration;
 
-use anyhow::Context;
 use clap::Args;
 use rundler_builder::RemoteBuilderClient;
 use rundler_pool::RemotePoolClient;
@@ -164,7 +163,7 @@ impl RpcArgs {
             unsafe_mode: common.unsafe_mode,
             port: self.port,
             host: self.host.clone(),
-            rpc_url: common.node_http.clone().context("must provide node_http")?,
+            rpc_url: common.node_http_url()?.to_string(),
             api_namespaces: apis,
             eth_api_settings,
             rundler_api_settings,

@@ -14,7 +14,6 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use alloy_primitives::Address;
-use anyhow::Context;
 use clap::Args;
 use rundler_pool::{LocalPoolBuilder, PoolConfig, PoolTask, PoolTaskArgs};
 use rundler_provider::Providers;
@@ -312,7 +311,7 @@ impl PoolArgs {
         Ok(PoolTaskArgs {
             chain_spec,
             unsafe_mode: common.unsafe_mode,
-            http_url: common.node_http.clone().context("must provide node_http")?,
+            http_url: common.node_http_url()?.to_string(),
             chain_poll_interval: Duration::from_millis(self.chain_poll_interval_millis),
             chain_max_sync_retries: self.chain_sync_max_retries,
             pool_configs,

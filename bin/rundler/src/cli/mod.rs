@@ -59,7 +59,7 @@ use rundler_types::{
     v0_6::UserOperation as UserOperationV0_6,
     v0_7::UserOperation as UserOperationV0_7,
 };
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 /// Main entry point for the CLI
 ///
@@ -235,13 +235,15 @@ pub struct CommonArgs {
     chain_spec: Option<String>,
 
     /// ETH Node HTTP URL to connect to
+    // A secret: node URLs often carry an API key, and the parsed options are logged
     #[arg(
         long = "node_http",
         name = "node_http",
         env = "NODE_HTTP",
-        global = true
+        global = true,
+        value_parser = parse_secret
     )]
-    node_http: Option<String>,
+    node_http: Option<SecretString>,
 
     /// Flag for turning unsafe bundling mode on
     #[arg(long = "unsafe", env = "UNSAFE", global = true)]
@@ -570,6 +572,14 @@ pub struct CommonArgs {
 }
 
 impl CommonArgs {
+    pub(crate) fn node_http_url(&self) -> anyhow::Result<&str> {
+        Ok(self
+            .node_http
+            .as_ref()
+            .context("must provide node_http")?
+            .expose_secret())
+    }
+
     pub fn bundle_limits(&self, chain_spec: &ChainSpec) -> BundleLimits {
         BundleLimits {
             target_bundle_execution_gas_limit: chain_spec
@@ -701,7 +711,7 @@ impl TryFrom<&CommonArgs> for AlloyNetworkConfig {
 
     fn try_from(value: &CommonArgs) -> Result<Self, Self::Error> {
         Ok(Self {
-            rpc_url: Url::parse(value.node_http.as_ref().context("must provide node_http")?)?,
+            rpc_url: Url::parse(value.node_http_url()?)?,
             client_timeout_seconds: value.provider_client_timeout_seconds,
             rate_limit_retry_enabled: value.provider_rate_limit_retry_enabled,
             consistency_retry_enabled: value.provider_consistency_retry_enabled,
@@ -1013,4 +1023,37 @@ async fn load_configs(
     };
 
     Ok((mempool_configs, builders_config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsed_options_log_omits_credentials() {
+        let cli = Cli::parse_from([
+            "rundler",
+            "node",
+            "--node_http",
+            "https://node.example.com/v2/node-api-key",
+            "--builder.submit_url",
+            "https://relay.example.com/?key=relay-api-key",
+            "--signer.redis_uri",
+            "redis://user:redis-password@redis.example.com:6379",
+        ]);
+
+        // `run` logs the parsed options with this format
+        let logged = format!("{cli:#?}");
+        for secret in ["node-api-key", "relay-api-key", "redis-password"] {
+            assert!(
+                !logged.contains(secret),
+                "{secret} is in the logged options"
+            );
+        }
+        // the value itself is intact
+        assert_eq!(
+            cli.common.node_http_url().unwrap(),
+            "https://node.example.com/v2/node-api-key"
+        );
+    }
 }

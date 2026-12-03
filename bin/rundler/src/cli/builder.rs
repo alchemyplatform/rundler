@@ -37,7 +37,7 @@ use rundler_types::{
     proxy::SubmissionProxy,
 };
 use rundler_utils::emit::{self, EVENT_CHANNEL_CAPACITY, WithEntryPoint};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
@@ -101,12 +101,14 @@ pub struct BuilderArgs {
     ///
     /// Only used when BUILDER_SENDER is "raw" or "polygonprivate". Never used by
     /// the fallback sender, which always submits to `node_http`.
+    // A secret: a relay URL can carry a key, and the parsed options are logged
     #[arg(
         long = "builder.submit_url",
         name = "builder.submit_url",
-        env = "BUILDER_SUBMIT_URL"
+        env = "BUILDER_SUBMIT_URL",
+        value_parser = super::parse_secret
     )]
-    pub submit_url: Option<String>,
+    pub submit_url: Option<SecretString>,
 
     /// Use the conditional RPC endpoint for transaction submission.
     ///
@@ -302,7 +304,7 @@ impl BuilderArgs {
         mempool_configs: Option<MempoolConfigs>,
         entry_point_builders: Option<EntryPointBuilderConfigs>,
     ) -> anyhow::Result<BuilderTaskArgs> {
-        let rpc_url = common.node_http.clone().context("must provide node_http")?;
+        let rpc_url = common.node_http_url()?.to_string();
 
         let mempool_configs = mempool_configs.unwrap_or_default();
         let entry_point_builders = entry_point_builders.unwrap_or_default();
@@ -422,13 +424,19 @@ impl BuilderArgs {
 
         match self.sender_type {
             TransactionSenderKind::Raw => Ok(TransactionSenderArgs::Raw(RawSenderArgs {
-                submit_url: self.submit_url.clone().unwrap_or_else(|| rpc_url.into()),
+                submit_url: self
+                    .submit_url
+                    .as_ref()
+                    .map_or_else(|| rpc_url.into(), |url| url.expose_secret().into()),
                 use_conditional_rpc: self.use_conditional_rpc,
                 chain_spec: chain_spec.clone(),
             })),
             TransactionSenderKind::PolygonPrivate => {
                 let primary = TransactionSenderArgs::PolygonPrivate(PolygonPrivateArgs {
-                    submit_url: self.submit_url.clone().unwrap_or_else(|| rpc_url.into()),
+                    submit_url: self
+                        .submit_url
+                        .as_ref()
+                        .map_or_else(|| rpc_url.into(), |url| url.expose_secret().into()),
                 });
                 Ok(maybe_with_fallback(primary))
             }
