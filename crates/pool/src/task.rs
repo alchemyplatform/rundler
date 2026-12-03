@@ -94,7 +94,6 @@ where
     {
         let chain_id = self.args.chain_spec.id;
         tracing::info!("Chain id: {chain_id}");
-        tracing::info!("Http url: {:?}", self.args.http_url);
 
         // create chain
         let chain_settings = chain::Settings {

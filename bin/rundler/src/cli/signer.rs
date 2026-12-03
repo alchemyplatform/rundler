@@ -21,7 +21,7 @@ use rundler_signer::{
     mapping::{FUNDING_GROUP_COUNT, SignerCounts, SignerMapping},
 };
 use rundler_types::EntryPointVersion;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 
 /// How signer keys are assigned to bundle workers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -92,13 +92,15 @@ pub struct SignerArgs {
     pub enable_kms_locking: bool,
 
     /// Redis URI to use for KMS leasing
+    // A secret: the URI can carry a password, and the parsed options are logged
     #[arg(
         long = "signer.redis_uri",
         name = "signer.redis_uri",
         env = "SIGNER_REDIS_URI",
-        default_value = ""
+        default_value = "",
+        value_parser = super::parse_secret
     )]
-    pub redis_uri: String,
+    pub redis_uri: SecretString,
 
     /// Redis lock TTL in milliseconds
     #[arg(
@@ -228,7 +230,7 @@ impl SignerArgs {
                     key_ids: self.aws_kms_key_ids.clone(),
                     to_lock: num_signers.unwrap_or(self.aws_kms_key_ids.len()),
                     settings: KmsLockingSettings {
-                        redis_uri: self.redis_uri.clone(),
+                        redis_uri: self.redis_uri.expose_secret().to_string(),
                         ttl_millis: self.redis_lock_ttl_millis,
                     },
                 });
@@ -365,7 +367,7 @@ impl SignerArgs {
 
     fn lock_settings(&self) -> Option<KmsLockingSettings> {
         self.enable_kms_locking.then(|| KmsLockingSettings {
-            redis_uri: self.redis_uri.clone(),
+            redis_uri: self.redis_uri.expose_secret().to_string(),
             ttl_millis: self.redis_lock_ttl_millis,
         })
     }
