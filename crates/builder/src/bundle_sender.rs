@@ -1823,7 +1823,7 @@ impl Trigger for BundleSenderTrigger {
             // 1 - new block
             //      - If auto mode, send next bundle
             // 2 - timer tick
-            //      - If auto mode, send next bundle
+            //      - If auto mode and a block has arrived, send next bundle
             // 3 - action recv
             //      - If change mode, change and restart loop
             //      - If send bundle and manual mode, send next bundle
@@ -1839,6 +1839,9 @@ impl Trigger for BundleSenderTrigger {
                 _ = self.timer.tick() => {
                     match self.bundling_mode {
                         BundlingMode::Manual => continue,
+                        // No block yet (the initial placeholder has a zero hash), so there is
+                        // no timestamp to select a gas schedule with. Wait for the first block.
+                        BundlingMode::Auto if self.last_block.block_hash == B256::ZERO => continue,
                         BundlingMode::Auto => break,
                     }
                 },
@@ -1977,6 +1980,7 @@ mod tests {
     use alloy_primitives::{U256, address};
     use mockall::Sequence;
     use rundler_provider::LatestFeeEstimate;
+    use rundler_task::TokioTaskExecutor;
     use rundler_types::{
         EntityInfos, GasFees, UserOperationPermissions, ValidTimeRange,
         chain::ChainSpec,
@@ -2212,6 +2216,40 @@ mod tests {
                 underpriced_info: None,
             })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_trigger_waits_for_first_block() {
+        let (heads_tx, heads_rx) = broadcast::channel(4);
+        let (_action_tx, action_rx) = mpsc::channel(1);
+        let mut trigger = BundleSenderTrigger::new(
+            &TokioTaskExecutor::default(),
+            action_rx,
+            Duration::from_millis(100),
+            heads_rx,
+        )
+        .await
+        .unwrap();
+
+        // timer ticks before the first block don't trigger: with no block there is no gas
+        // schedule to build with
+        let waited = tokio::time::timeout(Duration::from_secs(1), trigger.wait_for_trigger()).await;
+        assert!(waited.is_err());
+
+        let block_hash = B256::repeat_byte(1);
+        heads_tx
+            .send(Arc::new(NewHead {
+                block_hash,
+                ..new_head(1)
+            }))
+            .unwrap();
+
+        // the next tick after the first block triggers
+        tokio::time::timeout(Duration::from_secs(1), trigger.wait_for_trigger())
+            .await
+            .expect("should trigger once a block has arrived")
+            .unwrap();
+        assert_eq!(trigger.last_block().block_hash, block_hash);
     }
 
     #[tokio::test]
