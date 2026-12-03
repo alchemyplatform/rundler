@@ -53,7 +53,7 @@ use rundler_sim::{
     EstimationSettings, MIN_CALL_GAS_LIMIT, MempoolConfigs, PrecheckSettings, SimulationSettings,
 };
 use rundler_types::{
-    EntryPointAbiVersion, EntryPointVersion, PriorityFeeMode, TX_MAX_GAS_LIMIT,
+    EntryPointAbiVersion, EntryPointVersion, PriorityFeeMode, TX_MAX_GAS_LIMIT, Timestamp,
     chain::{ChainSpec, ForkActivation, TryFromWithSpec},
     da::DAGasOracleType,
     v0_6::UserOperation as UserOperationV0_6,
@@ -101,7 +101,10 @@ pub async fn run() -> anyhow::Result<()> {
             cs.pre_glamsterdam_gas_schedule(),
             cs.glamsterdam_gas_schedule(),
         );
-        if let ForkActivation::Timestamp(activation) = cs.glamsterdam_activation {
+        // The wall clock stands in for the head block's timestamp, which is what prices gas
+        if let ForkActivation::Timestamp(activation) = cs.glamsterdam_activation
+            && cs.merges_gas_schedules_after(Timestamp::now().seconds_since_epoch())
+        {
             tracing::warn!(
                 "Until Glamsterdam activation at {activation}, gas estimation, pool admission and bundle building use the larger cost of each gas field from both schedules. Required preVerificationGas is higher and bundle capacity may be lower until then."
             );

@@ -1785,7 +1785,8 @@ impl CancelPendingState {
 #[cfg_attr(test, automock)]
 trait Trigger {
     // Wait for the next trigger to send a bundle
-    // Depending on the mode this will either wait for the next block, a timer tick, or a manual trigger
+    // In auto mode this is a timer tick, once the first block has arrived. In manual mode it is a
+    // manual trigger. New blocks are recorded but don't trigger on their own.
     async fn wait_for_trigger(
         &mut self,
     ) -> anyhow::Result<Option<oneshot::Sender<SendBundleResult>>>;
@@ -1808,6 +1809,9 @@ struct BundleSenderTrigger {
     bundle_action_receiver: mpsc::Receiver<BundleSenderAction>,
     timer: tokio::time::Interval,
     last_block: NewHead,
+    // False until the first block arrives. Until then `last_block` is a placeholder with no
+    // timestamp, so there is no gas schedule to build a bundle with.
+    has_block: bool,
 }
 
 #[async_trait]
@@ -1819,10 +1823,10 @@ impl Trigger for BundleSenderTrigger {
         self.timer.reset();
 
         loop {
-            // 3 triggers for loop logic:
+            // Loop arms:
             // 1 - new block
-            //      - If auto mode, send next bundle
-            // 2 - timer tick
+            //      - Record it as the last block. A block doesn't send a bundle on its own
+            // 2 - timer tick, enabled once the first block has arrived
             //      - If auto mode, send next bundle
             // 3 - action recv
             //      - If change mode, change and restart loop
@@ -1834,9 +1838,12 @@ impl Trigger for BundleSenderTrigger {
                         bail!("Block stream closed");
                     };
 
-                    self.last_block = b;
+                    self.set_last_block(b);
                 },
-                _ = self.timer.tick() => {
+                // Until the first block there is no timestamp to select a gas schedule with.
+                // The interval bursts missed ticks, so once a block arrives an overdue tick
+                // fires at once.
+                _ = self.timer.tick(), if self.has_block => {
                     match self.bundling_mode {
                         BundlingMode::Manual => continue,
                         BundlingMode::Auto => break,
@@ -1876,11 +1883,12 @@ impl Trigger for BundleSenderTrigger {
     }
 
     async fn wait_for_block(&mut self) -> anyhow::Result<NewHead> {
-        self.last_block = self
+        let block = self
             .block_rx
             .recv()
             .await
             .ok_or_else(|| anyhow::anyhow!("Block stream closed"))?;
+        self.set_last_block(block);
         self.consume_blocks()?;
         Ok(self.last_block.clone())
     }
@@ -1916,13 +1924,20 @@ impl BundleSenderTrigger {
             block_rx,
             bundle_action_receiver,
             timer: tokio::time::interval(timer_interval),
+            // Placeholder until the first block arrives (see `has_block`)
             last_block: NewHead {
                 block_hash: B256::ZERO,
                 block_number: 0,
                 block_timestamp: None,
                 address_updates: vec![],
             },
+            has_block: false,
         })
+    }
+
+    fn set_last_block(&mut self, block: NewHead) {
+        self.last_block = block;
+        self.has_block = true;
     }
 
     async fn block_stream_task(
@@ -1958,7 +1973,7 @@ impl BundleSenderTrigger {
         loop {
             match self.block_rx.try_recv() {
                 Ok(b) => {
-                    self.last_block = b;
+                    self.set_last_block(b);
                 }
                 Err(mpsc::error::TryRecvError::Empty) => {
                     return Ok(());
@@ -1977,6 +1992,7 @@ mod tests {
     use alloy_primitives::{U256, address};
     use mockall::Sequence;
     use rundler_provider::LatestFeeEstimate;
+    use rundler_task::TokioTaskExecutor;
     use rundler_types::{
         EntityInfos, GasFees, UserOperationPermissions, ValidTimeRange,
         chain::ChainSpec,
@@ -2212,6 +2228,41 @@ mod tests {
                 underpriced_info: None,
             })
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_trigger_waits_for_first_block() {
+        let (heads_tx, heads_rx) = broadcast::channel(4);
+        let (_action_tx, action_rx) = mpsc::channel(1);
+        let mut trigger = BundleSenderTrigger::new(
+            &TokioTaskExecutor::default(),
+            action_rx,
+            Duration::from_millis(100),
+            heads_rx,
+        )
+        .await
+        .unwrap();
+
+        let mut wait = trigger.wait_for_trigger();
+
+        // ticks before the first block don't trigger: with no block there is no gas schedule
+        // to build with
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect_err("must not trigger before the first block");
+
+        // the tick is overdue, so the first block triggers at once rather than a tick later.
+        // `new_head` has a zero hash, like the start-up placeholder.
+        heads_tx.send(Arc::new(new_head(1))).unwrap();
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), &mut wait)
+            .await
+            .expect("should trigger once a block has arrived")
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
+        drop(wait);
+
+        assert_eq!(trigger.last_block().block_number, 1);
     }
 
     #[tokio::test]
