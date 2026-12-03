@@ -167,10 +167,9 @@ In the cancel pending state the builder is waiting for a cancellation transactio
 
 ### Triggers
 
-While in the building state the sender is waiting for a trigger. There are 3 types of triggers:
+While in the building state the sender is waiting for a trigger. There are 2 types of triggers:
 
-* New block (building mode: auto): Trigger bundle building when a new block is mined.
-* Time (building mode: auto): Trigger bundle building after `bundle_max_send_interval_millis` (chain spec) has elapsed without a bundle attempt.
+* Time (building mode: auto): Trigger bundle building once `bundle_max_send_interval_millis` (chain spec) has elapsed since the sender started waiting. New blocks don't trigger bundle building on their own: the sender records the latest block and builds against it on the next tick. The time trigger doesn't fire before the sender has seen its first block, because the block's timestamp selects the gas schedule.
 * Manual call (building mode: manual): Trigger bundle building on a call to `debug_bundler_sendBundleNow`.
 
 ### Underpriced bundle validation
