@@ -736,6 +736,16 @@ impl ChainSpec {
         }
     }
 
+    /// True if a transaction submitted after the given head may be included on either side of
+    /// a pending Glamsterdam activation, so [`ChainSpec::for_bundle_inclusion_after`] prices it
+    /// with the larger cost of each gas field from both schedules
+    pub fn merges_gas_schedules_after(&self, head_timestamp: u64) -> bool {
+        matches!(
+            self.glamsterdam_activation,
+            ForkActivation::Timestamp(activation) if head_timestamp < activation
+        )
+    }
+
     /// A gas schedule safe for a transaction submitted after the given head
     ///
     /// A submitted transaction may remain pending across a timestamp fork. Before activation,
@@ -745,7 +755,7 @@ impl ChainSpec {
     /// with this spec, so an op estimated before the fork is bundleable before and after it.
     pub fn for_bundle_inclusion_after(&self, head_timestamp: u64) -> Cow<'_, ChainSpec> {
         match self.glamsterdam_activation {
-            ForkActivation::Timestamp(activation) if head_timestamp < activation => {
+            ForkActivation::Timestamp(_) if self.merges_gas_schedules_after(head_timestamp) => {
                 let pre = self.pre_glamsterdam_gas_schedule();
                 let post = self.glamsterdam_gas_schedule();
                 let mut spec = self.clone();
@@ -1311,6 +1321,22 @@ mod tests {
             never.for_bundle_inclusion_after(ACTIVATION - 1),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn merges_gas_schedules_only_before_timestamp_activation() {
+        // Never and Genesis have no fork for a pending transaction to straddle.
+        let never = spec_with_activation(ForkActivation::Never);
+        assert!(!never.merges_gas_schedules_after(0));
+        assert!(!never.merges_gas_schedules_after(u64::MAX));
+        let genesis = spec_with_activation(ForkActivation::Genesis);
+        assert!(!genesis.merges_gas_schedules_after(0));
+
+        let timestamp = spec_with_activation(ForkActivation::Timestamp(ACTIVATION));
+        assert!(timestamp.merges_gas_schedules_after(0));
+        assert!(timestamp.merges_gas_schedules_after(ACTIVATION - 1));
+        assert!(!timestamp.merges_gas_schedules_after(ACTIVATION));
+        assert!(!timestamp.merges_gas_schedules_after(ACTIVATION + 1));
     }
 
     #[test]
