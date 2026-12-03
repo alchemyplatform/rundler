@@ -11,7 +11,10 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use admin::AdminCliArgs;
 use aggregator::AggregatorType;
@@ -101,7 +104,14 @@ pub async fn run() -> anyhow::Result<()> {
             cs.pre_glamsterdam_gas_schedule(),
             cs.glamsterdam_gas_schedule(),
         );
-        if let ForkActivation::Timestamp(activation) = cs.glamsterdam_activation {
+        // Wall-clock time stands in for the head block's timestamp. They differ by about a
+        // block time, which only matters in the seconds around activation.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let ForkActivation::Timestamp(activation) = cs.glamsterdam_activation
+            && now < activation
+        {
             tracing::warn!(
                 "Until Glamsterdam activation at {activation}, gas estimation, pool admission and bundle building use the larger cost of each gas field from both schedules. Required preVerificationGas is higher and bundle capacity may be lower until then."
             );
