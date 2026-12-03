@@ -1059,6 +1059,48 @@ mod tests {
         assert_eq!(err.code(), INTERNAL_ERROR_CODE);
     }
 
+    #[tokio::test]
+    async fn test_send_user_op_internal_pool_error_is_generic() {
+        use http::Extensions;
+        use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
+        use rundler_types::{EntryPointVersion, pool::PoolError};
+
+        use crate::{eth::EthApiServer, types::RpcUserOperation};
+
+        let cs = ChainSpec {
+            id: 1,
+            ..Default::default()
+        };
+        let ep = cs.entry_point_address_v0_6;
+        let mut entry_point = MockEntryPointV0_6::default();
+        entry_point.expect_address().return_const(ep);
+        entry_point
+            .expect_version()
+            .return_const(EntryPointVersion::V0_6);
+        let mut pool = MockPool::default();
+        pool.expect_add_op().returning(|_, _| {
+            Err(PoolError::Other(anyhow::anyhow!(
+                "RPC Error: error sending request for url (http://node.example/v2/path)"
+            )))
+        });
+
+        let api = create_api(
+            MockEvmProvider::default(),
+            entry_point,
+            pool,
+            MockGasEstimator::default(),
+            true,
+        );
+        let uo = UserOperationBuilder::new(&cs, UserOperationRequiredFields::default()).build();
+        let rpc_uo: RpcUserOperation = UserOperationVariant::from(uo).into();
+
+        let err = EthApiServer::send_user_operation(&api, &Extensions::new(), rpc_uo, ep, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), INTERNAL_ERROR_CODE);
+        assert_eq!(err.message(), "internal error: pool error");
+    }
+
     fn create_api(
         provider: MockEvmProvider,
         ep: MockEntryPointV0_6,
