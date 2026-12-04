@@ -724,6 +724,18 @@ impl TryFromWithSpec<&CommonArgs> for EstimationSettings {
             );
         }
 
+        // Metered estimation must see all of an op's state gas. Most clients give a call above
+        // 2^24 an EIP-8037 state-gas reservoir, which pays for state that the op's own limits
+        // pay for in a metered bundle, so an estimate made with more gas comes out short.
+        if chain_spec.glamsterdam_activation != ForkActivation::Never
+            && value.max_gas_estimation_gas > TX_MAX_GAS_LIMIT
+        {
+            anyhow::bail!(
+                "max_gas_estimation_gas ({}) must be at most {TX_MAX_GAS_LIMIT} on a chain with Glamsterdam: above it, estimation calls get a state-gas reservoir, which hides state gas from the estimate",
+                value.max_gas_estimation_gas,
+            );
+        }
+
         if bundle_limits.max_bundle_execution_gas_limit < MIN_CALL_GAS_LIMIT {
             anyhow::bail!(
                 "max_bundle_execution_gas ({}) must be greater than or equal to {}",
@@ -1157,5 +1169,38 @@ mod tests {
             cli.common.node_http_url().unwrap(),
             "https://node.example.com/v2/node-api-key"
         );
+    }
+
+    #[test]
+    fn max_gas_estimation_gas_is_capped_on_glamsterdam_chains() {
+        let estimation_settings = |activation: ForkActivation, max_gas_estimation_gas: u64| {
+            let max_gas_estimation_gas = max_gas_estimation_gas.to_string();
+            let cli = Cli::parse_from([
+                "rundler",
+                "node",
+                "--max_gas_estimation_gas",
+                max_gas_estimation_gas.as_str(),
+            ]);
+            let chain_spec = ChainSpec {
+                glamsterdam_activation: activation,
+                transaction_gas_limit: TX_MAX_GAS_LIMIT,
+                ..Default::default()
+            };
+            EstimationSettings::try_from_with_spec(&cli.common, &chain_spec)
+        };
+
+        // Without Glamsterdam the default stays valid
+        assert!(estimation_settings(ForkActivation::Never, 550_000_000).is_ok());
+
+        // Once Glamsterdam is scheduled or active, the setting must be at most 2^24
+        for activation in [ForkActivation::Genesis, ForkActivation::Timestamp(u64::MAX)] {
+            assert!(estimation_settings(activation, TX_MAX_GAS_LIMIT).is_ok());
+            let err = estimation_settings(activation, TX_MAX_GAS_LIMIT + 1).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("max_gas_estimation_gas (16777217) must be at most 16777216"),
+                "{err}"
+            );
+        }
     }
 }
