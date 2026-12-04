@@ -117,44 +117,79 @@ struct GroupConfig {
     metrics: GroupMetrics,
 }
 
+/// A kind of single-op assignment: one op bundled alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SingleOpKind {
+    /// A due suspect, isolated in its own bundle. See `docs/designs/poison-user-operations.md`.
+    Isolation,
+    /// A reservoir-mode op, bundled alone with `tx.gas = 2^24 + R`.
+    Reservoir,
+}
+
+/// A group's single-op slots of one kind.
+#[derive(Default)]
+struct SingleOpSlots {
+    /// Builders currently holding an assignment of this kind.
+    builders: HashSet<Address>,
+    /// Monotonic counter incremented each time an entrypoint is chosen for an assignment of
+    /// this kind. Tracked independently of `global_cycle` so this rotation doesn't affect
+    /// normal-work starvation accounting.
+    cycle: u64,
+}
+
 /// Per-group mutable state. Indexed like `Assigner::groups`.
 #[derive(Default)]
 struct GroupState {
     /// Cycle counter incremented on each assignment for this group
     global_cycle: u64,
-    /// Builders currently holding an isolation assignment for a suspect
-    /// operation. Bounds isolation capacity while normal work is eligible.
-    isolating_builders: HashSet<Address>,
-    /// Monotonic counter incremented each time an entrypoint is chosen for an
-    /// isolation assignment. Tracked independently of `global_cycle` so
-    /// isolation rotation doesn't affect normal-work starvation accounting.
-    isolation_cycle: u64,
+    /// Isolation slots, for suspect operations.
+    isolation: SingleOpSlots,
+    /// Reservoir-mode slots. Bounded jointly with `isolation` while normal work is eligible, so
+    /// the two together cannot starve normal work.
+    reservoir: SingleOpSlots,
+    /// Whether the last assignment that reached reservoir or normal work was reservoir mode.
+    /// Where the shared capacity is every builder of the group (one worker), reservoir mode and
+    /// normal work then take turns, so a stream of reservoir-mode ops cannot starve normal work.
+    reservoir_took_last_turn: bool,
+}
+
+impl GroupState {
+    fn slots(&mut self, kind: SingleOpKind) -> &mut SingleOpSlots {
+        match kind {
+            SingleOpKind::Isolation => &mut self.isolation,
+            SingleOpKind::Reservoir => &mut self.reservoir,
+        }
+    }
+
+    /// Builders holding a single-op slot of either kind. Both kinds share one capacity limit.
+    fn single_op_builders(&self) -> usize {
+        self.isolation.builders.len() + self.reservoir.builders.len()
+    }
 }
 
 struct State {
     /// Sender locks, shared by all groups.
     uo_sender_to_builder_state: HashMap<Address, (Address, LockState)>,
     builder_to_uo_senders: HashMap<Address, HashSet<Address>>,
-    /// Per-group cycle counters and isolation slots.
+    /// Per-group cycle counters and single-op slots.
     groups: Vec<GroupState>,
     /// Tracks when each entrypoint was last selected (by its group's cycle number)
     entrypoint_last_selected: HashMap<ProposerKey, u64>,
     /// Tracks which entrypoint a builder is pinned to for replacement attempts
     builder_to_pinned_proposer: HashMap<Address, ProposerKey>,
-    /// The op hash a builder is isolating, if any. Tracked independently of
-    /// the pool's suspect flag: `Success` clears suspect status as soon as
-    /// the RPC accepts a transaction, well before it's mined, so a stuck
-    /// isolation transaction needing a fee-bump replacement would otherwise
-    /// look like ordinary work by the time it needs replacing. Cleared
-    /// wherever `builder_to_pinned_proposer`/`isolating_builders` are.
-    builder_to_isolation_hash: HashMap<Address, B256>,
-    /// Tracks when each entrypoint was last chosen for an isolation
-    /// assignment (by its group's `isolation_cycle`). Mirrors `entrypoint_last_selected`'s
-    /// role for normal work: without it, suspect candidates are attempted in
-    /// fixed config order every call, so an entrypoint with due suspects that
-    /// happen to be unassignable this cycle can permanently block isolation
-    /// slots from reaching suspects on other entrypoints.
-    entrypoint_last_isolated: HashMap<ProposerKey, u64>,
+    /// The op a builder is bundling alone, and its kind, if any, so a replacement (e.g. a fee
+    /// bump) re-supplies exactly that op alone. Tracked independently of the pool's suspect
+    /// flag: `Success` clears suspect status as soon as the RPC accepts a transaction, well
+    /// before it's mined, so a stuck isolation transaction needing a fee-bump replacement would
+    /// otherwise look like ordinary work by the time it needs replacing. Cleared with the
+    /// builder's single-op slot.
+    builder_to_single_op: HashMap<Address, (B256, SingleOpKind)>,
+    /// Tracks when each entrypoint was last chosen for a single-op assignment of each kind (by
+    /// its group's cycle for that kind). Mirrors `entrypoint_last_selected`'s role for normal
+    /// work: without it, single-op candidates are attempted in fixed config order every call,
+    /// so an entrypoint with due ops that happen to be unassignable this cycle can permanently
+    /// block the slots from reaching ops on other entrypoints.
+    entrypoint_last_single_op: HashMap<(ProposerKey, SingleOpKind), u64>,
 }
 
 /// A candidate entrypoint for assignment, used during priority-based selection.
@@ -246,8 +281,8 @@ impl Assigner {
                 groups: group_states,
                 entrypoint_last_selected: HashMap::new(),
                 builder_to_pinned_proposer: HashMap::new(),
-                builder_to_isolation_hash: HashMap::new(),
-                entrypoint_last_isolated: HashMap::new(),
+                builder_to_single_op: HashMap::new(),
+                entrypoint_last_single_op: HashMap::new(),
             }),
             max_pool_ops_per_request,
             max_bundle_size,
@@ -268,17 +303,20 @@ impl Assigner {
             })
     }
 
-    /// Remove `builder_address` from every group's isolation slots. A builder only ever holds
-    /// a slot in its own group, so this frees at most one slot.
-    fn release_isolation_slot(&self, state: &mut State, builder_address: Address) {
+    /// Remove `builder_address` from every group's single-op slots and forget the op it was
+    /// bundling alone. A builder only ever holds a slot in its own group, so this frees at most
+    /// one slot.
+    fn release_single_op_slot(&self, state: &mut State, builder_address: Address) {
         for (config, group_state) in self.groups.iter().zip(state.groups.iter_mut()) {
-            if group_state.isolating_builders.remove(&builder_address) {
+            if group_state.isolation.builders.remove(&builder_address) {
                 config
                     .metrics
                     .isolating_builders
-                    .set(group_state.isolating_builders.len() as f64);
+                    .set(group_state.isolation.builders.len() as f64);
             }
+            group_state.reservoir.builders.remove(&builder_address);
         }
+        state.builder_to_single_op.remove(&builder_address);
     }
 
     /// Assigns work to a worker using priority-based entrypoint selection with starvation prevention.
@@ -306,7 +344,7 @@ impl Assigner {
 
         // If builder has confirmed locks, stay pinned to the same entrypoint.
         // This skips the all-entrypoint pool queries and candidate sorting.
-        let (pinned_target, isolation_hash) = {
+        let (pinned_target, single_op) = {
             let state = self.state.lock().unwrap();
             let pinned_target = state
                 .builder_to_pinned_proposer
@@ -325,13 +363,10 @@ impl Assigner {
                             })
                         })
                 });
-            let isolation_hash = pinned_target.as_ref().and_then(|_| {
-                state
-                    .builder_to_isolation_hash
-                    .get(&builder_address)
-                    .copied()
-            });
-            (pinned_target, isolation_hash)
+            let single_op = pinned_target
+                .as_ref()
+                .and_then(|_| state.builder_to_single_op.get(&builder_address).copied());
+            (pinned_target, single_op)
         };
         if let Some(pinned_proposer) = pinned_target {
             // A builder is only ever pinned to an entrypoint of its own group.
@@ -341,9 +376,9 @@ impl Assigner {
                     group_name(group.entry_point)
                 );
             }
-            if let Some(hash) = isolation_hash {
+            if let Some((hash, kind)) = single_op {
                 return self
-                    .assign_isolation_replacement(builder_address, hash, pinned_proposer)
+                    .assign_single_op_replacement(builder_address, hash, pinned_proposer, kind)
                     .await;
             }
             return self
@@ -388,6 +423,7 @@ impl Assigner {
 
         let mut candidates = Vec::new();
         let mut suspect_candidates = Vec::new();
+        let mut reservoir_candidates = Vec::new();
         let mut fee_filtered_candidate_exists = false;
         for (entrypoint_idx, (ep, result)) in group
             .infos
@@ -398,6 +434,13 @@ impl Assigner {
             let (suspects, ops): (Vec<_>, Vec<_>) = result?.into_iter().partition(|op| op.suspect);
             if !suspects.is_empty() {
                 suspect_candidates.push((ep.clone(), suspects));
+            }
+            // Reservoir-mode ops are always bundled alone, never in normal work. (A suspect one
+            // is isolated above, which is single-op too.)
+            let (reservoir_ops, ops): (Vec<_>, Vec<_>) =
+                ops.into_iter().partition(|op| op.reservoir);
+            if !reservoir_ops.is_empty() {
+                reservoir_candidates.push((ep.clone(), reservoir_ops));
             }
             let OpCounts {
                 assignable: assignable_count,
@@ -421,74 +464,55 @@ impl Assigner {
             }
         }
 
-        // Isolation is filled before normal work: while normal work is
-        // eligible, at most `max(1, num_workers / 2)` of the group's builders
-        // isolate so suspects cannot starve normal bundles; once normal work is
-        // exhausted, any idle builder may drain suspects. Recomputed on every
-        // assignment.
-        let isolation_limit = if candidates.is_empty() {
+        // Isolation, then reservoir mode, is filled before normal work:
+        // while normal work is eligible, at most `max(1, num_workers / 2)` of
+        // the group's builders isolate or bundle reservoir-mode ops, together,
+        // so they cannot starve normal bundles; once normal work is exhausted,
+        // any idle builder may take them. Recomputed on every assignment.
+        let single_op_limit = if candidates.is_empty() {
             group.num_workers
         } else {
             (group.num_workers / 2).max(1)
         };
-        group.metrics.isolation_limit.set(isolation_limit as f64);
+        group.metrics.isolation_limit.set(single_op_limit as f64);
 
-        if !suspect_candidates.is_empty() {
-            // Rotate entrypoint order by least-recently-isolated first (stable
-            // sort keeps never-isolated entrypoints in config order relative
-            // to each other). Without this, suspects are always tried in
-            // fixed config order, so an entrypoint that's always got enough
-            // due suspects to fill isolation capacity can starve every other
-            // entrypoint's suspects indefinitely - the same starvation
-            // problem entrypoint_last_selected already solves for normal work.
-            {
-                let state = self.state.lock().unwrap();
-                suspect_candidates.sort_by_key(|(ep, _)| {
-                    state
-                        .entrypoint_last_isolated
-                        .get(&ep.key())
-                        .copied()
-                        .unwrap_or(0)
-                });
-            }
-
-            // Reserve the isolation slot under the same lock as the capacity
-            // check: concurrent builders calling assign_work must not both
-            // read a count below the limit and then both insert, exceeding
-            // isolation_limit. Released below if no suspect ends up
-            // claimable, so a failed attempt doesn't waste the slot. The
-            // gauge is refreshed inside every critical section that touches
-            // `isolating_builders` so it can't go stale between mutations.
-            let reserved = {
-                let mut state = self.state.lock().unwrap();
-                let isolating = &mut state.groups[group_idx].isolating_builders;
-                let reserved =
-                    isolating.len() < isolation_limit && isolating.insert(builder_address);
-                group.metrics.isolating_builders.set(isolating.len() as f64);
-                reserved
-            };
-            if reserved {
-                match self
-                    .assign_isolation_work(
-                        group_idx,
-                        builder_address,
-                        suspect_candidates,
-                        max_sim_block_number,
-                        &required_fees,
-                    )
-                    .await
-                {
-                    Ok(Some(assignment)) => return Ok(AssignmentResult::Assigned(assignment)),
-                    // No claimable suspect, or an error: free the reserved slot.
-                    other => {
-                        let mut state = self.state.lock().unwrap();
-                        self.release_isolation_slot(&mut state, builder_address);
-                        other?;
-                    }
-                }
-            }
+        if let Some(assignment) = self
+            .assign_single_op_work(
+                SingleOpKind::Isolation,
+                group_idx,
+                builder_address,
+                suspect_candidates,
+                single_op_limit,
+                max_sim_block_number,
+                &required_fees,
+            )
+            .await?
+        {
+            return Ok(AssignmentResult::Assigned(assignment));
         }
 
+        // With one worker the shared capacity is the only builder: take turns with normal work.
+        let reservoir_turn = candidates.is_empty()
+            || single_op_limit < group.num_workers
+            || !self.state.lock().unwrap().groups[group_idx].reservoir_took_last_turn;
+        if reservoir_turn
+            && let Some(assignment) = self
+                .assign_single_op_work(
+                    SingleOpKind::Reservoir,
+                    group_idx,
+                    builder_address,
+                    reservoir_candidates,
+                    single_op_limit,
+                    max_sim_block_number,
+                    &required_fees,
+                )
+                .await?
+        {
+            self.state.lock().unwrap().groups[group_idx].reservoir_took_last_turn = true;
+            return Ok(AssignmentResult::Assigned(assignment));
+        }
+
+        self.state.lock().unwrap().groups[group_idx].reservoir_took_last_turn = false;
         if candidates.is_empty() {
             return Ok(if fee_filtered_candidate_exists {
                 AssignmentResult::NoOperationsAfterFeeFilter
@@ -622,28 +646,99 @@ impl Assigner {
         Ok(AssignmentResult::NoOperations)
     }
 
-    /// Attempts to assign a single-operation isolation bundle for one due
-    /// suspect. Returns `None` if no suspect is claimable by this builder.
+    /// Attempts to assign one of `candidates`' ops alone, as a single-op assignment of `kind`.
+    /// Returns `None` if there are no candidates, the group's single-op slots are full, or no op
+    /// is claimable by this builder.
     ///
-    /// The caller must have already reserved `builder_address`'s isolation
-    /// slot in `isolating_builders` before calling this, and releases it if
-    /// `None` or an error is returned.
-    async fn assign_isolation_work(
+    /// Entrypoints are tried least-recently-chosen first (a stable sort keeps never-chosen
+    /// entrypoints in config order relative to each other). Without this, ops are always tried
+    /// in fixed config order, so an entrypoint that always has enough due ops to fill the slots
+    /// can starve every other entrypoint's ops indefinitely - the same starvation problem
+    /// `entrypoint_last_selected` solves for normal work.
+    ///
+    /// The slot is reserved under the same lock as the capacity check, which both kinds share:
+    /// concurrent builders calling `assign_work` must not both read a count below `limit` and
+    /// then both insert, exceeding it. It is released if no op ends up claimable, so a failed
+    /// attempt doesn't waste it. The isolation gauge is refreshed inside every critical section
+    /// that touches the isolation slots so it can't go stale between mutations.
+    #[allow(clippy::too_many_arguments)]
+    async fn assign_single_op_work(
         &self,
+        kind: SingleOpKind,
         group_idx: usize,
         builder_address: Address,
-        suspect_candidates: Vec<(EntrypointInfo, Vec<PoolOperationSummary>)>,
+        mut candidates: Vec<(EntrypointInfo, Vec<PoolOperationSummary>)>,
+        limit: usize,
         max_sim_block_number: u64,
         required_fees: &GasFees,
     ) -> anyhow::Result<Option<WorkAssignment>> {
-        for (ep, suspects) in suspect_candidates {
-            for suspect in suspects {
-                let hash = suspect.hash;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let reserved = {
+            let mut state = self.state.lock().unwrap();
+            candidates.sort_by_key(|(ep, _)| {
+                state
+                    .entrypoint_last_single_op
+                    .get(&(ep.key(), kind))
+                    .copied()
+                    .unwrap_or(0)
+            });
+            let group_state = &mut state.groups[group_idx];
+            let reserved = group_state.single_op_builders() < limit
+                && group_state.slots(kind).builders.insert(builder_address);
+            if kind == SingleOpKind::Isolation {
+                self.groups[group_idx]
+                    .metrics
+                    .isolating_builders
+                    .set(group_state.isolation.builders.len() as f64);
+            }
+            reserved
+        };
+        if !reserved {
+            return Ok(None);
+        }
+
+        let result = self
+            .claim_single_op(
+                kind,
+                group_idx,
+                builder_address,
+                candidates,
+                max_sim_block_number,
+                required_fees,
+            )
+            .await;
+        // No claimable op, or an error: free the reserved slot.
+        if !matches!(result, Ok(Some(_))) {
+            let mut state = self.state.lock().unwrap();
+            self.release_single_op_slot(&mut state, builder_address);
+        }
+        result
+    }
+
+    /// Assigns the first op of `candidates` this builder can claim, alone, as a single-op
+    /// assignment of `kind`. Returns `None` if none is claimable.
+    ///
+    /// The caller must have already reserved `builder_address`'s slot of `kind`, and releases
+    /// it if `None` or an error is returned.
+    async fn claim_single_op(
+        &self,
+        kind: SingleOpKind,
+        group_idx: usize,
+        builder_address: Address,
+        candidates: Vec<(EntrypointInfo, Vec<PoolOperationSummary>)>,
+        max_sim_block_number: u64,
+        required_fees: &GasFees,
+    ) -> anyhow::Result<Option<WorkAssignment>> {
+        for (ep, ops) in candidates {
+            for op in ops {
+                let hash = op.hash;
                 let assigned_ops = self
                     .assign_ops_internal(
                         builder_address,
                         &ep,
-                        vec![suspect],
+                        vec![op],
                         max_sim_block_number,
                         required_fees,
                     )
@@ -652,37 +747,46 @@ impl Assigner {
                     continue;
                 }
 
-                tracing::info!(
-                    "Builder Assigner: isolation assignment of suspect op {hash:?} to builder {builder_address:?}"
-                );
                 {
                     let mut state = self.state.lock().unwrap();
-                    // isolating_builders was already reserved by the caller.
-                    // Pin so revert processing can find the proposer; suspects
-                    // do not refresh starvation tracking for normal work.
+                    // Pin so revert processing can find the proposer; single-op work does not
+                    // refresh starvation tracking for normal work.
                     state
                         .builder_to_pinned_proposer
                         .insert(builder_address, ep.key());
                     state
-                        .builder_to_isolation_hash
-                        .insert(builder_address, hash);
-                    // Record this entrypoint as most-recently-isolated so the
-                    // rotation in assign_work's caller moves on to other
-                    // entrypoints with due suspects next time.
-                    let group_state = &mut state.groups[group_idx];
-                    group_state.isolation_cycle += 1;
-                    let isolation_cycle = group_state.isolation_cycle;
+                        .builder_to_single_op
+                        .insert(builder_address, (hash, kind));
+                    // Record this entrypoint as most-recently-chosen for `kind`, so the rotation
+                    // in `assign_single_op_work` moves on to other entrypoints next time.
+                    let slots = state.groups[group_idx].slots(kind);
+                    slots.cycle += 1;
+                    let cycle = slots.cycle;
                     state
-                        .entrypoint_last_isolated
-                        .insert(ep.key(), isolation_cycle);
+                        .entrypoint_last_single_op
+                        .insert((ep.key(), kind), cycle);
                 }
-                ep_metrics_for(&ep).ep_isolation_assignments.increment(1);
+                let ep_metrics = ep_metrics_for(&ep);
+                match kind {
+                    SingleOpKind::Isolation => {
+                        tracing::info!(
+                            "Builder Assigner: isolation assignment of suspect op {hash:?} to builder {builder_address:?}"
+                        );
+                        ep_metrics.ep_isolation_assignments.increment(1);
+                    }
+                    SingleOpKind::Reservoir => {
+                        tracing::info!(
+                            "Builder Assigner: reservoir-mode assignment of op {hash:?} to builder {builder_address:?}"
+                        );
+                        ep_metrics.ep_assignments.increment(1);
+                    }
+                }
 
                 return Ok(Some(WorkAssignment {
                     entry_point: ep.address,
                     filter_id: ep.filter_id,
                     operations: assigned_ops,
-                    is_isolation: true,
+                    is_isolation: kind == SingleOpKind::Isolation,
                 }));
             }
         }
@@ -714,6 +818,8 @@ impl Assigner {
                 filter_id.clone(),
             )
             .await?;
+        // Reservoir-mode ops are only ever bundled alone (`assign_single_op_work`).
+        let ops: Vec<_> = ops.into_iter().filter(|op| !op.reservoir).collect();
 
         let OpCounts {
             assignable: assignable_count,
@@ -802,15 +908,19 @@ impl Assigner {
     /// isolation hash independently of pool suspect state avoids both: this
     /// always returns the original op alone, or no work if it has left the
     /// pool.
-    async fn assign_isolation_replacement(
+    ///
+    /// A reservoir-mode op is re-supplied the same way: it must stay alone in the replacement
+    /// too.
+    async fn assign_single_op_replacement(
         &self,
         builder_address: Address,
         hash: B256,
         proposer_key: ProposerKey,
+        kind: SingleOpKind,
     ) -> anyhow::Result<AssignmentResult> {
         let Some(op) = self.pool.get_op_by_hash(hash).await? else {
             tracing::warn!(
-                "Builder Assigner: isolation op {hash:?} for builder {builder_address:?} no longer in pool, cannot replace"
+                "Builder Assigner: single-op bundle op {hash:?} for builder {builder_address:?} no longer in pool, cannot replace"
             );
             return Ok(AssignmentResult::NoOperations);
         };
@@ -819,9 +929,9 @@ impl Assigner {
             entry_point: proposer_key.0,
             filter_id: proposer_key.1,
             operations: vec![op],
-            is_isolation: true,
+            is_isolation: kind == SingleOpKind::Isolation,
         };
-        tracing::info!("Builder Assigner: isolation replacement assignment: {assignment:?}");
+        tracing::info!("Builder Assigner: single-op replacement assignment: {assignment:?}");
 
         Ok(AssignmentResult::Assigned(assignment))
     }
@@ -1078,8 +1188,7 @@ impl Assigner {
                 self.metrics.active_builders.decrement(1);
                 state.builder_to_uo_senders.remove(&builder_address);
                 state.builder_to_pinned_proposer.remove(&builder_address);
-                state.builder_to_isolation_hash.remove(&builder_address);
-                self.release_isolation_slot(&mut state, builder_address);
+                self.release_single_op_slot(&mut state, builder_address);
             }
         }
 
@@ -1105,8 +1214,7 @@ impl Assigner {
             .get(&builder_address)
             .map(ep_metrics_for_key);
         state.builder_to_pinned_proposer.remove(&builder_address);
-        state.builder_to_isolation_hash.remove(&builder_address);
-        self.release_isolation_slot(&mut state, builder_address);
+        self.release_single_op_slot(&mut state, builder_address);
         let Some(builder_senders) = state.builder_to_uo_senders.remove(&builder_address) else {
             return;
         };
@@ -1578,6 +1686,180 @@ mod tests {
         mock_pool
     }
 
+    fn mock_pool_with_reservoir(
+        ops: Vec<PoolOperation>,
+        reservoir_senders: Vec<Address>,
+    ) -> MockPool {
+        mock_pool_with_suspects_and_reservoir(ops, vec![], reservoir_senders)
+    }
+
+    fn mock_pool_with_suspects_and_reservoir(
+        ops: Vec<PoolOperation>,
+        suspect_senders: Vec<Address>,
+        reservoir_senders: Vec<Address>,
+    ) -> MockPool {
+        let mut mock_pool = MockPool::new();
+        let ops_cloned = ops.clone();
+        mock_pool
+            .expect_get_ops_summaries()
+            .returning(move |_, _, max_suspects, _| {
+                Ok(ops_cloned
+                    .iter()
+                    .map(|op| {
+                        let mut summary: PoolOperationSummary = op.into();
+                        summary.suspect = suspect_senders.contains(&op.uo.sender());
+                        summary.reservoir = reservoir_senders.contains(&op.uo.sender());
+                        summary
+                    })
+                    .filter(|summary| !summary.suspect || max_suspects > 0)
+                    .collect::<Vec<_>>())
+            });
+        mock_pool
+            .expect_get_ops_by_hashes()
+            .returning(move |_, hashes| {
+                Ok(ops
+                    .iter()
+                    .filter(|op| hashes.contains(&op.uo.hash()))
+                    .cloned()
+                    .collect::<Vec<_>>())
+            });
+        mock_pool
+    }
+
+    #[tokio::test]
+    async fn test_reservoir_op_assigned_alone() {
+        // 1 reservoir-mode op + 2 normal ops with 4 signers
+        let ops = create_test_ops(&[address(1), address(2), address(3)]);
+        let mock_pool = mock_pool_with_reservoir(ops, vec![address(3)]);
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 4, 10, 10, 0.50);
+
+        let reservoir = assign_expect_default(&assigner, address(10)).await;
+        assert!(!reservoir.is_isolation);
+        assert_eq!(reservoir.operations.len(), 1);
+        assert_eq!(reservoir.operations[0].uo.sender(), address(3));
+
+        let normal = assign_expect_default(&assigner, address(11)).await;
+        assert_eq!(normal.operations.len(), 2);
+        assert!(
+            normal
+                .operations
+                .iter()
+                .all(|op| op.uo.sender() != address(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reservoir_capped_while_normal_work_eligible() {
+        // 2 reservoir-mode ops + 1 normal op with 2 signers: reservoir limit is 1
+        let ops = create_test_ops(&[address(1), address(2), address(3)]);
+        let mock_pool = mock_pool_with_reservoir(ops, vec![address(2), address(3)]);
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 2, 10, 10, 0.50);
+
+        let first = assign_expect_default(&assigner, address(10)).await;
+        assert_eq!(first.operations.len(), 1);
+        assert_ne!(first.operations[0].uo.sender(), address(1));
+
+        // the second builder gets the normal op, never the other reservoir-mode op
+        let second = assign_expect_default(&assigner, address(11)).await;
+        assert_eq!(second.operations.len(), 1);
+        assert_eq!(second.operations[0].uo.sender(), address(1));
+    }
+
+    /// With one signer, reservoir mode and normal work take turns: a stream of reservoir-mode
+    /// ops cannot starve normal work.
+    #[tokio::test]
+    async fn reservoir_single_signer_takes_turns_with_normal_work() {
+        let ops = create_test_ops(&[address(1), address(2)]);
+        let mock_pool = mock_pool_with_reservoir(ops, vec![address(2)]);
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 1, 10, 10, 0.50);
+        let mut senders = vec![];
+        for _ in 0..4 {
+            let assignment = assign_cycle(&assigner, address(10)).await;
+            assert_eq!(assignment.operations.len(), 1);
+            senders.push(assignment.operations[0].uo.sender());
+        }
+        assert_eq!(senders, [address(2), address(1), address(2), address(1)]);
+    }
+
+    /// Isolation and reservoir mode share one capacity: with 2 signers, a suspect and a
+    /// reservoir-mode op cannot take both builders while normal work is eligible.
+    #[tokio::test]
+    async fn test_reservoir_and_isolation_capped_jointly() {
+        let ops = create_test_ops(&[address(1), address(2), address(3)]);
+        let mock_pool =
+            mock_pool_with_suspects_and_reservoir(ops, vec![address(2)], vec![address(3)]);
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 2, 10, 10, 0.50);
+
+        let first = assign_expect_default(&assigner, address(10)).await;
+        assert!(first.is_isolation);
+        assert_eq!(first.operations[0].uo.sender(), address(2));
+
+        // the second builder gets the normal op, not the reservoir-mode op
+        let second = assign_expect_default(&assigner, address(11)).await;
+        assert!(!second.is_isolation);
+        assert_eq!(second.operations.len(), 1);
+        assert_eq!(second.operations[0].uo.sender(), address(1));
+    }
+
+    #[tokio::test]
+    async fn test_reservoir_replacement_stays_singleton() {
+        let ops = create_test_ops(&[address(1), address(2), address(3)]);
+        let reservoir_op = ops
+            .iter()
+            .find(|op| op.uo.sender() == address(3))
+            .unwrap()
+            .clone();
+        let mut mock_pool = mock_pool_with_reservoir(ops, vec![address(3)]);
+        mock_pool.expect_get_op_by_hash().returning(move |hash| {
+            Ok((hash == reservoir_op.uo.hash()).then(|| reservoir_op.clone()))
+        });
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 4, 10, 10, 0.50);
+
+        let first = assign_expect_default(&assigner, address(10)).await;
+        assert_eq!(first.operations[0].uo.sender(), address(3));
+        assigner
+            .confirm_senders_drop_unused(address(10), &[address(3)])
+            .unwrap();
+
+        // a fee bump for the same builder re-supplies the op alone
+        let replacement = assign_expect_default(&assigner, address(10)).await;
+        assert!(!replacement.is_isolation);
+        assert_eq!(replacement.operations.len(), 1);
+        assert_eq!(replacement.operations[0].uo.sender(), address(3));
+    }
+
+    #[tokio::test]
+    async fn test_reservoir_op_never_joins_pinned_normal_work() {
+        let ops = create_test_ops(&[address(1), address(2), address(3)]);
+        let mock_pool = mock_pool_with_reservoir(ops, vec![address(3)]);
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), test_entrypoints(), 4, 10, 10, 0.50);
+
+        // builder 10 takes the reservoir-mode op, builder 11 the normal work
+        let _ = assign_expect_default(&assigner, address(10)).await;
+        let normal = assign_expect_default(&assigner, address(11)).await;
+        assert_eq!(normal.operations.len(), 2);
+        assigner
+            .confirm_senders_drop_unused(address(11), &[address(1)])
+            .unwrap();
+
+        // the reservoir-mode op's sender is free again, but builder 11's pinned replacement
+        // still only gets normal work
+        assigner.release_all(address(10));
+        let replacement = assign_expect_default(&assigner, address(11)).await;
+        assert!(
+            replacement
+                .operations
+                .iter()
+                .all(|op| op.uo.sender() != address(3))
+        );
+    }
+
     #[tokio::test]
     async fn test_suspect_isolated_alone() {
         // 1 suspect + 2 normal ops with 4 signers: isolation limit is 2
@@ -1708,9 +1990,9 @@ mod tests {
     async fn test_isolation_reservation_atomic_under_concurrency() {
         // 2 suspects + 1 normal op with 2 signers: isolation limit is 1.
         // Two builders race to isolate concurrently; the capacity check and
-        // the isolating_builders reservation must happen under the same lock
-        // so at most 1 can claim the single slot, even when both requests
-        // are genuinely running in parallel (not just interleaved awaits).
+        // the slot reservation must happen under the same lock so at most 1
+        // can claim the single slot, even when both requests are genuinely
+        // running in parallel (not just interleaved awaits).
         let ops = create_test_ops(&[address(1), address(2), address(3)]);
         let suspect_senders = [address(2), address(3)];
         let ops_for_summaries = ops.clone();
@@ -1733,7 +2015,7 @@ mod tests {
             .expect_get_ops_by_hashes()
             .returning(move |_, hashes| {
                 // Widen the race window so both concurrent callers are
-                // inside assign_isolation_work at the same time.
+                // inside claim_single_op at the same time.
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 Ok(ops_for_hashes
                     .iter()
@@ -1896,6 +2178,7 @@ mod tests {
                     filter_id: None,
                     perms: UserOperationPermissions::default(),
                     sender_is_7702: false,
+                    reservoir_gas: None,
                 }
             })
             .collect()
@@ -2556,6 +2839,67 @@ mod tests {
                 TEST_ENTRY_POINT_2,
             ],
             "isolation should alternate across entrypoints instead of starving EP2"
+        );
+    }
+
+    /// Reservoir-mode ops on two entrypoints, with normal work on the first so one builder at a
+    /// time bundles reservoir-mode ops: assignments alternate rather than starve the second.
+    #[tokio::test]
+    async fn test_reservoir_rotates_across_entrypoints() {
+        let ep1_ops =
+            create_test_ops_for_entrypoint(&[address(1), address(2), address(4)], TEST_ENTRY_POINT);
+        let ep2_ops = create_test_ops_for_entrypoint(&[address(3)], TEST_ENTRY_POINT_2);
+        let reservoir = [address(1), address(2), address(3)];
+        let mut mock_pool = MockPool::new();
+        let (ep1_clone, ep2_clone) = (ep1_ops.clone(), ep2_ops.clone());
+        mock_pool
+            .expect_get_ops_summaries()
+            .returning(move |ep, _, _, _| {
+                let ops = if ep == TEST_ENTRY_POINT {
+                    &ep1_clone
+                } else {
+                    &ep2_clone
+                };
+                Ok(ops
+                    .iter()
+                    .map(|op| {
+                        let mut summary: PoolOperationSummary = op.into();
+                        summary.reservoir = reservoir.contains(&op.uo.sender());
+                        summary
+                    })
+                    .collect::<Vec<_>>())
+            });
+        mock_pool
+            .expect_get_ops_by_hashes()
+            .returning(move |ep, hashes| {
+                let ops = if ep == TEST_ENTRY_POINT {
+                    &ep1_ops
+                } else {
+                    &ep2_ops
+                };
+                Ok(ops
+                    .iter()
+                    .filter(|op| hashes.contains(&op.uo.hash()))
+                    .cloned()
+                    .collect::<Vec<_>>())
+            });
+        let assigner =
+            Assigner::single_group(Box::new(mock_pool), two_entrypoints(), 2, 1024, 1024, 0.50);
+
+        let mut entry_points = Vec::new();
+        for _ in 0..4 {
+            let assignment = assign_cycle(&assigner, address(0)).await;
+            assert_eq!(assignment.operations.len(), 1);
+            entry_points.push(assignment.entry_point);
+        }
+        assert_eq!(
+            entry_points,
+            vec![
+                TEST_ENTRY_POINT,
+                TEST_ENTRY_POINT_2,
+                TEST_ENTRY_POINT,
+                TEST_ENTRY_POINT_2,
+            ]
         );
     }
 
