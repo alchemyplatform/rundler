@@ -199,6 +199,14 @@ where
             .clone()
             .context("entry point v0.6 not supplied")?;
 
+        let sponsored_reservoir = pool_config.reservoir_estimation_settings.map(|settings| {
+            Arc::new(ReservoirEstimator::new(
+                self.providers.evm().clone(),
+                ep_providers.entry_point().clone(),
+                settings,
+            )) as Arc<dyn SponsoredReservoirEstimator<_>>
+        });
+
         if unsafe_mode {
             let simulator = UnsafeSimulator::new(
                 ep_providers.entry_point().clone(),
@@ -212,7 +220,7 @@ where
                 event_sender,
                 ep_providers,
                 simulator,
-                None,
+                sponsored_reservoir,
             )
         } else {
             let simulator = simulation::new_v0_6_simulator(
@@ -228,7 +236,7 @@ where
                 event_sender,
                 ep_providers,
                 simulator,
-                None,
+                sponsored_reservoir,
             )
         }
     }

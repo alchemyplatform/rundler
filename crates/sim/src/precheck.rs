@@ -425,8 +425,8 @@ where
             .map(|surplus| PrecheckViolation::ReservoirGasTooHigh(surplus, 0))
     }
 
-    /// The op's PVG surplus over the metered requirement, if Glamsterdam is active, the op is
-    /// v0.7+ and the surplus reaches [`gas::reservoir_threshold`].
+    /// The op's PVG surplus over the metered requirement, if Glamsterdam is active and the surplus
+    /// reaches [`gas::reservoir_threshold`].
     fn reservoir_surplus(
         &self,
         op: &UO,
@@ -434,9 +434,7 @@ where
         block_timestamp: u64,
         async_data: &AsyncData,
     ) -> Option<u128> {
-        if !chain_spec.reservoir_mode_enabled_at(block_timestamp)
-            || op.entry_point_version() < EntryPointVersion::V0_7
-        {
+        if !chain_spec.reservoir_mode_enabled_at(block_timestamp) {
             return None;
         }
         let surplus = op
@@ -1761,34 +1759,50 @@ mod tests {
     }
 
     #[test]
-    fn test_reservoir_mode_not_for_v0_6() {
+    fn test_reservoir_mode_for_v0_6() {
         let cs = glamsterdam();
         let (_, provider, entry_point, fee_estimator) = create_base_config();
+        let settings = Settings::default();
         let prechecker = PrecheckerImpl::new(
             cs.clone(),
             Arc::new(provider),
             entry_point,
             fee_estimator,
-            Settings::default(),
+            settings,
         );
-        let op = UserOperationBuilder::new(
-            &cs,
-            UserOperationRequiredFields {
-                call_gas_limit: 130_000,
-                verification_gas_limit: 60_000,
-                pre_verification_gas: 100_000_000,
-                ..Default::default()
-            },
-        )
-        .build();
-        assert_eq!(
+        let async_data = get_test_async_data();
+        let op = |pre_verification_gas| {
+            UserOperationBuilder::new(
+                &cs,
+                UserOperationRequiredFields {
+                    call_gas_limit: 130_000,
+                    verification_gas_limit: 60_000,
+                    pre_verification_gas,
+                    ..Default::default()
+                },
+            )
+            .build()
+        };
+        let reservoir_gas = |op: &UserOperationV0_6| {
             prechecker.reservoir_gas(
-                &op,
+                op,
                 &cs,
                 0,
-                &get_test_async_data(),
-                &UserOperationPermissions::default()
-            ),
+                &async_data,
+                &UserOperationPermissions::default(),
+            )
+        };
+
+        // A v0.6 op is classified as a v0.7 one: reservoir mode iff its PVG surplus reaches its
+        // threshold, with R = the surplus.
+        let reservoir = op(100_000_000);
+        let surplus = 100_000_000 - async_data.min_pre_verification_gas;
+        assert!(
+            surplus >= gas::reservoir_threshold(&reservoir, &cs, settings.max_bundle_execution_gas)
+        );
+        assert_eq!(reservoir_gas(&reservoir), Some(surplus));
+        assert_eq!(
+            reservoir_gas(&op(async_data.min_pre_verification_gas)),
             None
         );
     }
