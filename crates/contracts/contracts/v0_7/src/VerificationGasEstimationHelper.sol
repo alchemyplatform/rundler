@@ -146,7 +146,16 @@ contract VerificationGasEstimationHelper {
         uint256 offset = UserOperationLib.PAYMASTER_VALIDATION_GAS_OFFSET;
         assembly {
             let ptr := add(add(paymasterAndData, 0x20), offset)
-            mstore(ptr, shl(128, value))
+            // mstore writes 32 bytes: the high 16 bytes hold
+            // paymasterVerificationGasLimit, the low 16 bytes hold
+            // paymasterPostOpGasLimit, which must be preserved.
+            mstore(
+                ptr,
+                or(
+                    shl(128, value),
+                    and(mload(ptr), 0xffffffffffffffffffffffffffffffff)
+                )
+            )
         }
 
         _setFeesFields(userOp, constantFee);
