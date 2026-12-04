@@ -614,6 +614,27 @@ pub struct UserOperationOptionalGas {
     pub aggregator: Option<Address>,
 }
 
+impl From<&UserOperation> for UserOperationOptionalGas {
+    /// A sent op as an op with every gas field provided
+    fn from(op: &UserOperation) -> Self {
+        Self {
+            sender: op.sender,
+            nonce: op.nonce,
+            init_code: op.init_code.clone(),
+            call_data: op.call_data.clone(),
+            call_gas_limit: Some(op.call_gas_limit),
+            verification_gas_limit: Some(op.verification_gas_limit),
+            pre_verification_gas: Some(op.pre_verification_gas),
+            max_fee_per_gas: Some(op.max_fee_per_gas),
+            max_priority_fee_per_gas: Some(op.max_priority_fee_per_gas),
+            paymaster_and_data: op.paymaster_and_data.clone(),
+            signature: op.signature.clone(),
+            eip7702_auth_address: op.authorization_tuple.as_ref().map(|auth| auth.address),
+            aggregator: UserOperationTrait::aggregator(op),
+        }
+    }
+}
+
 impl UserOperationOptionalGas {
     /// Fill in the optional and dummy fields of the user operation with values
     /// that will cause the maximum possible calldata gas cost.
