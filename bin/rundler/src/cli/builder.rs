@@ -679,7 +679,7 @@ fn check_single_op_state_gas_headroom(
         .min(u128::from(TX_MAX_GAS_LIMIT));
     if tx_gas > tx_gas_limit {
         anyhow::bail!(
-            "max_bundle_execution_gas ({max_bundle_gas}) is too large on a chain with Glamsterdam: an op bundled alone may go over it by its state gas (up to {max_state_gas}), and its transaction then needs {tx_gas} gas with the {BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT}% overhead, above {tx_gas_limit}. Lower max_bundle_transaction_gas_limit_ratio"
+            "max_bundle_execution_gas ({max_bundle_gas}) is too large on a chain with Glamsterdam: an op bundled alone may go over it by its state gas (up to {max_state_gas}), and its transaction then needs {tx_gas} gas with the {BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT}% overhead, above {tx_gas_limit}. Lower max_bundle_transaction_gas_limit_ratio, or, if the chain's transaction_gas_limit is unset or above {TX_MAX_GAS_LIMIT}, set it to {TX_MAX_GAS_LIMIT}"
         );
     }
     Ok(())
@@ -720,16 +720,29 @@ mod tests {
             check_single_op_state_gas_headroom(&spec(ForkActivation::Never), cap(0.95)).is_ok()
         );
         // With Glamsterdam scheduled or active, 0.95 of 2^24 fits with the gas overhead, but not
-        // with the refund write's state gas as well. The default 0.9 leaves room for it.
+        // with the refund write's state gas as well. The default 0.9 leaves room for it, and the
+        // most is about 0.946.
         for activation in [ForkActivation::Genesis, ForkActivation::Timestamp(u64::MAX)] {
             let cs = spec(activation);
             assert!(check_single_op_state_gas_headroom(&cs, cap(0.9)).is_ok());
+            assert!(check_single_op_state_gas_headroom(&cs, cap(0.9465)).is_ok());
+            assert!(check_single_op_state_gas_headroom(&cs, cap(0.9466)).is_err());
             let err = check_single_op_state_gas_headroom(&cs, cap(0.95)).unwrap_err();
             assert!(
                 err.to_string()
                     .starts_with("max_bundle_execution_gas (15938355) is too large"),
                 "{err}"
             );
+
+            // With a transaction gas limit above 2^24, the transaction must still fit 2^24
+            let above = ChainSpec {
+                transaction_gas_limit: 30_000_000,
+                ..cs
+            };
+            let err =
+                check_single_op_state_gas_headroom(&above, above.transaction_gas_limit_mult(0.9))
+                    .unwrap_err();
+            assert!(err.to_string().ends_with("set it to 16777216"), "{err}");
         }
     }
 

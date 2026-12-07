@@ -309,11 +309,11 @@ pub struct CommonArgs {
     /// chain's transaction gas limit.
     ///
     /// A bundle of one op may go over it by that op's EIP-8037 state gas (a self-paying
-    /// sender's zero-deposit refund write, 97,920 by default), which admission and gas
-    /// estimation leave out. On a chain with Glamsterdam, the builder refuses to start unless
-    /// the cap plus that state gas, with the 5% bundle gas overhead, fits within the transaction
-    /// gas limit and 2^24: with a 2^24 transaction gas limit, the ratio can be at most about
-    /// 0.946.
+    /// sender's zero-deposit refund write, 97,920 with the Glamsterdam preset), which admission
+    /// and gas estimation leave out. On a chain with Glamsterdam, the builder refuses to start
+    /// unless the cap plus that state gas, with the 5% bundle gas overhead, fits within the
+    /// transaction gas limit and 2^24: with a 2^24 transaction gas limit, the ratio can be at
+    /// most about 0.946.
     #[arg(
         long = "max_bundle_transaction_gas_limit_ratio",
         name = "max_bundle_transaction_gas_limit_ratio",

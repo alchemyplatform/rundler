@@ -5142,10 +5142,13 @@ mod tests {
 
     /// An op bundled alone may go over `max_bundle_gas` by its state gas, here the refund write
     /// of a self-paying sender whose deposit is empty, since admission caps its computation gas
-    /// without it. An op over the cap without its state gas is still skipped.
+    /// without it. An op over the cap without its state gas is still skipped, and so is an op
+    /// that fits only without its state gas in a bundle with another op.
     #[tokio::test]
     async fn test_op_bundled_alone_may_go_over_max_bundle_gas_by_its_state_gas() {
-        const MAX_BUNDLE_GAS: u128 = 25_000_000; // `mock_make_bundle_at`'s
+        // `mock_make_bundle_at`'s
+        const TARGET_BUNDLE_GAS: u128 = 10_000_000;
+        const MAX_BUNDLE_GAS: u128 = 25_000_000;
         let cs = ChainSpec {
             eip7623_enabled: true,
             glamsterdam_activation: ForkActivation::Genesis,
@@ -5156,41 +5159,67 @@ mod tests {
         let state_gas = cs.zero_deposit_refund_gas();
         assert!(state_gas > 0, "the refund write is priced");
 
-        // An op whose computation gas without its state gas is about `MAX_BUNDLE_GAS - under`
-        let op_under_cap_by = |sender: Address, under: i128| {
-            let op = |call_gas_limit: u128| {
-                UserOperationBuilder::new(
-                    &cs,
-                    UserOperationRequiredFields {
-                        sender,
-                        call_gas_limit,
-                        pre_verification_gas: DEFAULT_PVG,
-                        ..Default::default()
-                    },
-                )
-                .build()
-            };
+        let op = |sender: Address, call_gas_limit: u128| {
+            UserOperationBuilder::new(
+                &cs,
+                UserOperationRequiredFields {
+                    sender,
+                    call_gas_limit,
+                    pre_verification_gas: DEFAULT_PVG,
+                    ..Default::default()
+                },
+            )
+            .build()
+        };
+        // The computation gas of a bundle of `ops`, without their state gas
+        let bundle_computation = |ops: &[UserOperation]| {
+            let mut context = single_op_context(ops[0].clone(), 0);
+            for op in &ops[1..] {
+                context
+                    .groups_by_aggregator
+                    .get_mut(&Address::ZERO)
+                    .unwrap()
+                    .ops_with_simulations
+                    .push(OpWithSimulation {
+                        op: op.clone(),
+                        simulation: SimulationResult::default(),
+                        sponsored_da_gas: 0,
+                        state_gas: 0,
+                        reservoir_gas: None,
+                        sponsorship_max_cost: None,
+                    });
+            }
+            context.get_bundle_computation_gas_limit(&cs) as i128
+        };
+        // An op from `sender` that, after the ops `before`, brings the bundle's computation gas
+        // without state gas to about `MAX_BUNDLE_GAS - under`
+        let op_under_cap_by = |before: &[UserOperation], sender: Address, under: i128| {
             let computation = |op: &UserOperation| {
-                single_op_context(op.clone(), 0).get_bundle_computation_gas_limit(&cs) as i128
+                let mut ops = before.to_vec();
+                ops.push(op.clone());
+                bundle_computation(&ops)
             };
             // Not quite linear in the call gas limit, so step towards the target
             let target = MAX_BUNDLE_GAS as i128 - under;
             let mut call_gas_limit = 0;
             for _ in 0..10 {
-                call_gas_limit =
-                    (call_gas_limit as i128 + target - computation(&op(call_gas_limit))) as u128;
+                call_gas_limit = (call_gas_limit as i128 + target
+                    - computation(&op(sender, call_gas_limit)))
+                    as u128;
             }
-            let op = op(call_gas_limit);
+            let op = op(sender, call_gas_limit);
             (computation(&op), op)
         };
-        let bundle_alone = |op: UserOperation| async move {
+        let bundle_of = |ops: Vec<UserOperation>| async move {
             mock_make_bundle_at(
-                vec![MockOp {
-                    op,
-                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
-                    perms: UserOperationPermissions::default(),
-                    reservoir_gas: None,
-                }],
+                ops.into_iter()
+                    .map(|op| MockOp {
+                        op,
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    })
+                    .collect(),
                 vec![],
                 vec![HandleOpsOut::Success],
                 vec![],
@@ -5215,10 +5244,10 @@ mod tests {
 
         // Fits the cap without its state gas, not with it: bundled, with its state gas
         let (computation, fits) =
-            op_under_cap_by(EMPTY_DEPOSIT_SENDERS[0], (state_gas / 2) as i128);
+            op_under_cap_by(&[], EMPTY_DEPOSIT_SENDERS[0], (state_gas / 2) as i128);
         assert!(computation <= MAX_BUNDLE_GAS as i128);
         assert!(computation + state_gas as i128 > MAX_BUNDLE_GAS as i128);
-        let bundle = bundle_alone(fits.clone()).await;
+        let bundle = bundle_of(vec![fits.clone()]).await;
         assert_eq!(
             bundle.ops_per_aggregator,
             vec![UserOpsPerAggregator {
@@ -5234,10 +5263,29 @@ mod tests {
         );
 
         // Over the cap without its state gas: skipped
-        let (computation, over) = op_under_cap_by(EMPTY_DEPOSIT_SENDERS[1], -1_000);
+        let (computation, over) = op_under_cap_by(&[], EMPTY_DEPOSIT_SENDERS[1], -1_000);
         assert!(computation > MAX_BUNDLE_GAS as i128);
-        let bundle = bundle_alone(over).await;
+        let bundle = bundle_of(vec![over]).await;
         assert!(bundle.ops_per_aggregator.is_empty(), "{bundle:?}");
+
+        // In a bundle with another op, its state gas counts. After a small funded op, below the
+        // target so that the next op is checked against the cap, an op that fits only without
+        // its state gas is skipped
+        let first = op(address(1), 100_000);
+        let before = std::slice::from_ref(&first);
+        assert!(bundle_computation(before) < TARGET_BUNDLE_GAS as i128);
+        let (computation, second) =
+            op_under_cap_by(before, EMPTY_DEPOSIT_SENDERS[0], (state_gas / 2) as i128);
+        assert!(computation <= MAX_BUNDLE_GAS as i128);
+        assert!(computation + state_gas as i128 > MAX_BUNDLE_GAS as i128);
+        let bundle = bundle_of(vec![first.clone(), second]).await;
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![first],
+                ..Default::default()
+            }]
+        );
     }
 
     #[tokio::test]
