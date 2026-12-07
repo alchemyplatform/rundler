@@ -665,17 +665,10 @@ fn check_single_op_state_gas_headroom(
     if chain_spec.glamsterdam_activation == ForkActivation::Never {
         return Ok(());
     }
-    // The most state gas an op can have (`UserOperation::state_pre_verification_gas`), before or
-    // after activation
-    let max_state_gas = u128::from(
-        chain_spec
-            .pre_glamsterdam_gas_schedule()
-            .zero_deposit_refund_gas
-            .max(
-                chain_spec
-                    .glamsterdam_gas_schedule()
-                    .zero_deposit_refund_gas,
-            ),
+    // The most state gas an op can have, with the gas schedule before activation (the spec's own
+    // fields) or after it
+    let max_state_gas = rundler_types::max_state_pre_verification_gas(chain_spec).max(
+        rundler_types::max_state_pre_verification_gas(&chain_spec.at_timestamp(u64::MAX)),
     );
     let tx_gas = math::increase_by_percent(
         max_bundle_gas.saturating_add(max_state_gas),

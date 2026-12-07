@@ -548,9 +548,20 @@ pub trait UserOperation: Debug + Clone + Send + Sync + 'static {
     /// A sender paying for itself whose EntryPoint deposit slot is empty (or unknown) at bundle
     /// start: the refund write after metering re-creates the deposit slot (see
     /// [`Self::zero_deposit_slot_state_gas`]).
+    ///
+    /// At most [`max_state_pre_verification_gas`]: a new term here must be added there too.
     fn state_pre_verification_gas(&self, chain_spec: &ChainSpec, state: &PvgState) -> u128 {
         self.zero_deposit_slot_state_gas(chain_spec, state)
     }
+}
+
+/// Returns the most [`UserOperation::state_pre_verification_gas`] can be for any user operation
+/// and state priced with `chain_spec`.
+///
+/// The builder lets a user operation bundled alone go over the bundle gas cap by its state gas,
+/// and checks at startup that the cap has room for this much.
+pub fn max_state_pre_verification_gas(chain_spec: &ChainSpec) -> u128 {
+    chain_spec.zero_deposit_refund_gas()
 }
 
 /// Returns the unmetered gas of the EntryPoint copying `call_data` into memory for the inner
@@ -1302,6 +1313,70 @@ mod glamsterdam_tests {
             self_paying[0].zero_deposit_slot_state_gas(&ChainSpec::default(), &PvgState::unknown()),
             0
         );
+    }
+
+    /// `max_state_pre_verification_gas` bounds `state_pre_verification_gas` for every op shape
+    /// and state, and is reached: before and after Glamsterdam, and with the schedules merged
+    /// while an activation is pending. The builder sizes its single-op state gas headroom with it.
+    #[test]
+    fn max_state_pre_verification_gas_bounds_every_op() {
+        let mut states = Vec::new();
+        for sender_deposit_is_zero in [None, Some(true), Some(false)] {
+            for authority in [
+                None,
+                Some(AuthorityState::Missing),
+                Some(AuthorityState::NoCode),
+                Some(AuthorityState::HasCode),
+            ] {
+                states.push(PvgState {
+                    sender_deposit_is_zero,
+                    authority,
+                });
+            }
+        }
+        let pending_activation = ChainSpec {
+            id: DEVNET_CHAIN_ID,
+            glamsterdam_activation: ForkActivation::Timestamp(1),
+            ..ChainSpec::default()
+        }
+        .for_bundle_inclusion_after(0)
+        .into_owned();
+
+        for (spec, priced) in [
+            (ChainSpec::default(), false),
+            (glamsterdam_spec(), true),
+            (pending_activation, true),
+        ] {
+            let max = max_state_pre_verification_gas(&spec);
+            assert_eq!(max > 0, priced, "{max}");
+            let self_paying =
+                include_str!("testdata/glamsterdam_devnet8/self_pay_zero_deposit_n2.hex");
+            let ops = [
+                fixture_ops(self_paying, &spec, false),
+                // With a 7702 authorization, whose state gas is in the authorization gas instead
+                fixture_ops(self_paying, &spec, true),
+                fixture_ops(
+                    include_str!("testdata/glamsterdam_devnet8/paymaster_n1.hex"),
+                    &spec,
+                    false,
+                ),
+                fixture_ops(
+                    include_str!("testdata/glamsterdam_devnet8/auth_empty_paymaster_n1.hex"),
+                    &spec,
+                    true,
+                ),
+            ]
+            .concat();
+            let mut most = 0;
+            for op in &ops {
+                for state in &states {
+                    let state_gas = op.state_pre_verification_gas(&spec, state);
+                    assert!(state_gas <= max, "{state_gas} > {max} with {state:?}");
+                    most = most.max(state_gas);
+                }
+            }
+            assert_eq!(most, max, "the bound is reached");
+        }
     }
 
     /// A self-paying op with `call_data_len` non-zero bytes of call data and no execution gas,
