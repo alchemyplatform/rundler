@@ -368,7 +368,7 @@ The mapping file is a JSON array with one entry per signer key:
 - Addresses and KMS key ids must be unique, and for each entry point the three groups must have the same number of keys.
 - Rundler locks one funding key, and for each entry point registers the first `N` keys of that entry point and group in file order, where `N` comes from `--signer.counts`. It refuses to start if a key's KMS address differs from the address in the file.
 - Only append new entries to the file. Reordering or changing existing entries moves keys between entry points or groups.
-- The `admin fund-signers` and `defund-signers` commands don't support the mapping layout yet and refuse to run with `--signer.layout mapping`. `admin list-signers` supports it, see below.
+- The `admin fund-signers` command doesn't support the mapping layout yet and refuses to run with `--signer.layout mapping`. `admin list-signers` and `admin defund-signers` support it, see below.
 
 When funding is enabled, Rundler will run a background process that will fund keys whose balance has fallen below `fund_below` with a transaction from the funding key that increases their balance to `fund_to`.
 
@@ -390,6 +390,25 @@ With `--log.json` (`LOG_JSON=true`) the output is one JSON object per line. Ever
 $ ./rundler admin list-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
     --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
     --signer.fund_below 0.05 --signer.fund_to 0.1 --group b --selected-only
+```
+
+#### Defunding mapped signers
+
+`rundler admin defund-signers` with `--signer.layout mapping` moves the balance above `--signer.fund_to` out of the keys you select, and always leaves `fund_to` in each key. It reads the same mapping settings as `list-signers` and checks them the same way.
+
+- **Selection:** `--keys` (addresses or KMS key ids, comma separated), `--entry-point` and `--group`. A key is defunded if it matches every selector given. At least one selector is required, and a `--keys` entry that isn't in the mapping fails the run. `--count` is not used.
+- **Destination:** `--to <address>`, or by default each key's own group funding key (the 1st, 2nd or 3rd key in `--signer.aws_kms_key_ids`), whose address is read from its KMS public key.
+- **Dry run by default:** it prints the plan (per key: balance, amount and destination; a total per destination). `--broadcast` sends one transfer per key with something to defund, each signed by that key's KMS key, then prints the new balances. Before signing, every KMS key must resolve to the address in the mapping, or nothing is sent.
+- It takes no lock and doesn't need Redis. A selected key of the group a running node holds may be sending bundles at the same time; a defunding transaction can then collide with the node's nonce and one of the two is rejected or replaced. Only the excess above `fund_to` moves, so the node's funder doesn't react.
+- Signing needs `kms:Sign` on the selected keys. The dry run only needs `kms:GetPublicKey` for the funding keys.
+- With `--log.json` the output is one JSON object per line, tagged with `record` (`defundConfig`, `defundPlan`, `defundTotal`, `defundTx`, `balanceAfter`).
+
+With the legacy layout, `--to` is required and the selection flags are rejected.
+
+```sh
+$ ./rundler admin defund-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_to 0.1 --entry-point v0.6 --group b
 ```
 
 ## Example Usage

@@ -19,6 +19,7 @@ use rundler_types::{EntryPointVersion, chain::ChainSpec};
 
 use crate::cli::signer::{SignerArgs, SignerLayout};
 
+mod defund_mapped_signers;
 mod defund_signers;
 mod fund_signers;
 mod list_mapped_signers;
@@ -53,9 +54,8 @@ pub(crate) struct AdminContext {
     pub(crate) json: bool,
 }
 
-/// `fund-signers` and `defund-signers` only build the legacy signing scheme. Under the
-/// mapping layout they would act on the legacy key chunks instead of the mapped keys, so
-/// they refuse to run.
+/// `fund-signers` only builds the legacy signing scheme. Under the mapping layout it would
+/// act on the legacy key chunks instead of the mapped keys, so it refuses to run.
 fn ensure_legacy_layout(command: &str, signer_args: &SignerArgs) -> anyhow::Result<()> {
     if signer_args.layout == SignerLayout::Mapping {
         bail!(
@@ -86,10 +86,21 @@ pub async fn run(
             ensure_legacy_layout("fund-signers", &args.signer_args)?;
             fund_signers::fund_signers(args, chain_spec, providers, task_spawner).await?;
         }
-        Command::DefundSigners(args) => {
-            ensure_legacy_layout("defund-signers", &args.signer_args)?;
-            defund_signers::defund_signers(args, chain_spec, providers, task_spawner).await?;
-        }
+        Command::DefundSigners(args) => match args.signer_args.layout {
+            SignerLayout::Mapping => {
+                defund_mapped_signers::defund_mapped_signers(
+                    args,
+                    &ctx,
+                    &chain_spec,
+                    providers,
+                    task_spawner,
+                )
+                .await?;
+            }
+            SignerLayout::Legacy => {
+                defund_signers::defund_signers(args, chain_spec, providers, task_spawner).await?;
+            }
+        },
     }
 
     Ok(())
@@ -110,29 +121,66 @@ mod tests {
     /// The layout guard each command applies before doing anything.
     fn check_layout(command: &Command) -> anyhow::Result<()> {
         match command {
-            // list-signers supports both layouts
-            Command::ListSigners(_) => Ok(()),
+            // list-signers and defund-signers support both layouts
+            Command::ListSigners(_) | Command::DefundSigners(_) => Ok(()),
             Command::FundSigners(args) => ensure_legacy_layout("fund-signers", &args.signer_args),
-            Command::DefundSigners(args) => {
-                ensure_legacy_layout("defund-signers", &args.signer_args)
-            }
         }
     }
 
     #[test]
-    fn fund_and_defund_refuse_mapping_layout() {
-        for args in [
-            vec!["fund-signers"],
-            vec!["defund-signers", "--to", DEFUND_TO],
-        ] {
-            let mut args = args;
-            args.extend(["--signer.layout", "mapping"]);
-            let err = check_layout(&command(&args)).unwrap_err();
-            assert!(
-                err.to_string().contains("SIGNER_LAYOUT=mapping"),
-                "{args:?}: {err}"
-            );
-        }
+    fn fund_refuses_mapping_layout() {
+        let err =
+            check_layout(&command(&["fund-signers", "--signer.layout", "mapping"])).unwrap_err();
+        assert!(err.to_string().contains("SIGNER_LAYOUT=mapping"), "{err}");
+    }
+
+    #[test]
+    fn defund_allows_mapping_layout() {
+        check_layout(&command(&[
+            "defund-signers",
+            "--signer.layout",
+            "mapping",
+            "--group",
+            "a",
+        ]))
+        .unwrap();
+    }
+
+    #[test]
+    fn defund_parses_mapping_selectors() {
+        let Command::DefundSigners(args) = command(&[
+            "defund-signers",
+            "--signer.layout",
+            "mapping",
+            "--keys",
+            "0x0000000000000000000000000000000000000001,key-id",
+            "--entry-point",
+            "v0.9",
+            "--group",
+            "a,b",
+        ]) else {
+            panic!("expected defund-signers");
+        };
+        assert_eq!(args.to, None);
+        assert_eq!(
+            args.keys,
+            vec!["0x0000000000000000000000000000000000000001", "key-id"]
+        );
+        assert_eq!(args.entry_points, vec![EntryPointVersion::V0_9]);
+        assert_eq!(args.groups, vec![FundingGroup::A, FundingGroup::B]);
+        assert_eq!(
+            args.mapping_only_flags(),
+            vec!["--keys", "--entry-point", "--group"]
+        );
+    }
+
+    #[test]
+    fn defund_legacy_still_takes_to() {
+        let Command::DefundSigners(args) = command(&["defund-signers", "--to", DEFUND_TO]) else {
+            panic!("expected defund-signers");
+        };
+        assert_eq!(args.to, Some(DEFUND_TO.parse().unwrap()));
+        assert!(args.mapping_only_flags().is_empty());
     }
 
     #[test]

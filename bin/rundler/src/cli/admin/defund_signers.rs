@@ -16,13 +16,15 @@ use std::time::Duration;
 use alloy_consensus::{SignableTransaction, TxEnvelope, TypedTransaction};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_network::TransactionBuilder;
-use alloy_primitives::{Address, Signature, U256};
+use alloy_primitives::{Address, Signature, TxHash, U256};
 use anyhow::{Context, bail};
 use clap::Args;
-use rundler_provider::{DAGasOracle, EvmProvider, Providers, TransactionRequest};
-use rundler_signer::{SignerLease, utils};
+use rundler_provider::{
+    DAGasOracle, EvmProvider, Providers, TransactionReceipt, TransactionRequest,
+};
+use rundler_signer::{SignerLease, mapping::FundingGroup, utils};
 use rundler_task::TaskSpawnerExt;
-use rundler_types::chain::ChainSpec;
+use rundler_types::{EntryPointVersion, chain::ChainSpec};
 
 use crate::cli::signer::SignerArgs;
 
@@ -30,7 +32,7 @@ use crate::cli::signer::SignerArgs;
 pub(super) struct DefundSignersArgs {
     /// The number of signers to defund
     #[arg(short, long)]
-    count: Option<usize>,
+    pub(super) count: Option<usize>,
 
     /// Signer arguments
     #[command(flatten)]
@@ -38,11 +40,41 @@ pub(super) struct DefundSignersArgs {
 
     /// Broadcast the defunding transactions
     #[arg(short, long)]
-    broadcast: bool,
+    pub(super) broadcast: bool,
 
-    /// The address to send the defunding transactions to
+    /// The address to send the defunding transactions to. Required with the legacy layout;
+    /// with the mapping layout each key defaults to its own group's funding key
     #[arg(short, long, value_parser = parse_address)]
-    to: Address,
+    pub(super) to: Option<Address>,
+
+    /// Mapping layout only: defund these keys, by address or KMS key id
+    #[arg(long = "keys", value_delimiter = ',')]
+    pub(super) keys: Vec<String>,
+
+    /// Mapping layout only: defund only keys of these entry points, e.g. `v0.6,v0.7`
+    #[arg(long = "entry-point", value_delimiter = ',')]
+    pub(super) entry_points: Vec<EntryPointVersion>,
+
+    /// Mapping layout only: defund only keys of these funding groups, e.g. `a,b`
+    #[arg(long = "group", value_delimiter = ',')]
+    pub(super) groups: Vec<FundingGroup>,
+}
+
+impl DefundSignersArgs {
+    /// The flags that only apply to `--signer.layout mapping`.
+    pub(super) fn mapping_only_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if !self.keys.is_empty() {
+            flags.push("--keys");
+        }
+        if !self.entry_points.is_empty() {
+            flags.push("--entry-point");
+        }
+        if !self.groups.is_empty() {
+            flags.push("--group");
+        }
+        flags
+    }
 }
 
 fn parse_address(s: &str) -> Result<Address, String> {
@@ -56,6 +88,16 @@ pub(super) async fn defund_signers(
     providers: impl Providers + 'static,
     task_spawner: impl TaskSpawnerExt + 'static,
 ) -> anyhow::Result<()> {
+    let mapping_only = args.mapping_only_flags();
+    if !mapping_only.is_empty() {
+        bail!(
+            "{}: only supported with --signer.layout mapping",
+            mapping_only.join(", ")
+        );
+    }
+    let Some(to) = args.to else {
+        bail!("--to is required with the legacy signer layout");
+    };
     let Some(fund_to) = args.signer_args.fund_to else {
         anyhow::bail!("Fund to balance not set");
     };
@@ -98,7 +140,7 @@ pub(super) async fn defund_signers(
     println!(
         "Total to defund: {} to address {:?}",
         alloy_primitives::utils::format_ether(total),
-        args.to
+        to
     );
 
     if !args.broadcast {
@@ -111,7 +153,7 @@ pub(super) async fn defund_signers(
         tasks.push(defund_signer(
             signer,
             chain_spec.clone(),
-            args.to,
+            to,
             amount,
             providers.evm().clone(),
             providers.da_gas_oracle().clone(),
@@ -152,6 +194,35 @@ async fn defund_signer(
     da_gas_oracle: impl DAGasOracle,
     signer_args: &SignerArgs,
 ) -> anyhow::Result<()> {
+    let tx_hash = send_defund_tx(
+        &signer,
+        &chain_spec,
+        to,
+        amount,
+        &provider,
+        &da_gas_oracle,
+        signer_args,
+    )
+    .await?;
+    println!("Defunding transaction {tx_hash} sent");
+
+    let tx_receipt = wait_for_defund_tx(&provider, tx_hash, signer_args).await?;
+
+    tracing::info!("Defunding transaction {tx_hash} mined. Receipt: {tx_receipt:?}");
+
+    Ok(())
+}
+
+/// Sign and send one transfer of `amount` from `signer` to `to`.
+pub(super) async fn send_defund_tx(
+    signer: &SignerLease,
+    chain_spec: &ChainSpec,
+    to: Address,
+    amount: U256,
+    provider: &impl EvmProvider,
+    da_gas_oracle: &impl DAGasOracle,
+    signer_args: &SignerArgs,
+) -> anyhow::Result<TxHash> {
     let (nonce, max_fee_per_gas, priority_fee) = utils::get_nonce_and_fees(
         &provider,
         signer.address(),
@@ -205,17 +276,20 @@ async fn defund_signer(
     let tx_bytes = signer.sign_tx_raw(tx).await?;
 
     let tx_hash = provider.send_raw_transaction(tx_bytes).await?;
-    println!("Defunding transaction {tx_hash} sent");
+    Ok(tx_hash)
+}
 
-    let tx_receipt = utils::wait_for_txn(
-        &provider,
+/// Wait for a defunding transaction to be mined, with the funding poll settings.
+pub(super) async fn wait_for_defund_tx(
+    provider: &impl EvmProvider,
+    tx_hash: TxHash,
+    signer_args: &SignerArgs,
+) -> anyhow::Result<TransactionReceipt> {
+    utils::wait_for_txn(
+        provider,
         tx_hash,
         signer_args.funding_txn_poll_max_retries,
         Duration::from_millis(signer_args.funding_txn_poll_interval_ms),
     )
-    .await?;
-
-    tracing::info!("Defunding transaction {tx_hash} mined. Receipt: {tx_receipt:?}");
-
-    Ok(())
+    .await
 }
