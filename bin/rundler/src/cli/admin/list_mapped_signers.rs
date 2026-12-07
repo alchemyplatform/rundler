@@ -17,36 +17,27 @@
 //! funding key addresses from KMS public keys. It never builds a signer manager, takes a
 //! lock or signs anything, and it does not report which funding group a pod holds.
 
-use std::{
-    collections::HashMap,
-    fmt::Write,
-    io::{self, ErrorKind},
-};
+use std::{collections::HashMap, fmt::Write, io};
 
-use alloy_primitives::{Address, U256, utils::format_ether};
+use alloy_primitives::{Address, U256};
 use anyhow::{Context, bail};
 use futures::{StreamExt, stream};
 use rundler_provider::{EvmProvider, Providers};
-use rundler_signer::{
-    kms_key_addresses,
-    mapping::{FundingGroup, SignerCounts, SignerMapping, entry_point_name},
-};
+use rundler_signer::mapping::{FundingGroup, SignerCounts, SignerMapping, entry_point_name};
 use rundler_types::{EntryPointVersion, chain::ChainSpec};
 use serde_json::{Map, Value, json};
 
-use super::{AdminContext, list_signers::ListSignersArgs};
-use crate::cli::json::get_json_config;
+use super::{
+    AdminContext,
+    list_signers::ListSignersArgs,
+    mapped::{
+        ENTRY_POINTS, FundingKey, MappedConfig, eth, funding_keys, insert_amount, mapped_keys,
+        object, table, write_output,
+    },
+};
 
 /// Nonce requests in flight at once.
 const NONCE_CONCURRENCY: usize = 16;
-
-/// Entry points in display order.
-const ENTRY_POINTS: [EntryPointVersion; 4] = [
-    EntryPointVersion::V0_6,
-    EntryPointVersion::V0_7,
-    EntryPointVersion::V0_8,
-    EntryPointVersion::V0_9,
-];
 
 pub(super) async fn list_mapped_signers(
     args: ListSignersArgs,
@@ -57,37 +48,15 @@ pub(super) async fn list_mapped_signers(
     if args.count.is_some() {
         bail!("--count is not used with --signer.layout mapping; SIGNER_COUNTS sets the counts");
     }
+    let config = MappedConfig::load(&args.signer_args, ctx).await?;
+    let funding = funding_keys(&config.funding_key_ids, chain_spec.id).await?;
+    let MappedConfig {
+        mapping_path,
+        mapping,
+        counts,
+        ..
+    } = &config;
     let signer_args = &args.signer_args;
-    let mapping_path = signer_args
-        .mapping_path
-        .as_deref()
-        .context("SIGNER_LAYOUT=mapping requires SIGNER_MAPPING_PATH")?;
-    let counts = signer_args
-        .counts
-        .clone()
-        .context("SIGNER_LAYOUT=mapping requires SIGNER_COUNTS")?;
-    let funding_key_ids = &signer_args.aws_kms_key_ids;
-
-    let mapping = get_json_config::<SignerMapping>(mapping_path)
-        .await
-        .with_context(|| format!("should load signer mapping from {mapping_path}"))?;
-    mapping
-        .validate_against(&ctx.enabled_entry_points, &counts, funding_key_ids)
-        .context("signer mapping does not match the signer configuration")?;
-
-    let funding_addresses = kms_key_addresses(funding_key_ids.clone(), chain_spec.id)
-        .await
-        .context("should read the funding key addresses from KMS")?;
-    let funding = FundingGroup::ALL
-        .into_iter()
-        .zip(funding_key_ids.iter().cloned())
-        .zip(funding_addresses)
-        .map(|((group, kms_key_id), address)| FundingKey {
-            group,
-            kms_key_id,
-            address,
-        })
-        .collect::<Vec<_>>();
 
     let evm = providers.evm();
     let signer_addresses = mapping
@@ -118,8 +87,8 @@ pub(super) async fn list_mapped_signers(
 
     let input = ReportInput {
         mapping_path,
-        mapping: &mapping,
-        counts: &counts,
+        mapping,
+        counts,
         funding,
         balances,
         nonces,
@@ -132,23 +101,6 @@ pub(super) async fn list_mapped_signers(
         render_text(&report)
     };
     write_output(&mut io::stdout().lock(), &output)
-}
-
-/// Write the report. A closed pipe (for example `| head`, or `jq` exiting early) ends the
-/// command quietly instead of panicking, as `print!` would.
-fn write_output<W: io::Write>(out: &mut W, output: &str) -> anyhow::Result<()> {
-    match out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
-        result => result.context("should write the report to stdout"),
-    }
-}
-
-/// A funding key: the `i`th key in `SIGNER_AWS_KMS_KEY_IDS` funds group `i`.
-#[derive(Debug, Clone)]
-pub(super) struct FundingKey {
-    group: FundingGroup,
-    kms_key_id: String,
-    address: Address,
 }
 
 /// Everything the report is computed from. Built by [`list_mapped_signers`] from the
@@ -271,34 +223,23 @@ fn top_up(balance: U256, (fund_below, fund_to): (U256, U256)) -> U256 {
 pub(super) fn build_report(input: &ReportInput<'_>, filter: &Filter) -> Report {
     let balance = |address: &Address| input.balances.get(address).copied().unwrap_or_default();
 
-    // Every mapped key with its position inside its (entry point, group), ordered by
-    // entry point, group and position. Position follows file order, like
-    // `SignerMapping::select`.
-    let mut all = Vec::new();
-    for entry_point in ENTRY_POINTS {
-        let count = input.counts.get(entry_point).unwrap_or(0);
-        for group in FundingGroup::ALL {
-            let keys = input
-                .mapping
-                .signers()
-                .iter()
-                .filter(|s| s.entry_point == entry_point && s.group == group);
-            for (position, signer) in keys.enumerate() {
-                let balance = balance(&signer.address);
-                all.push(SignerRow {
-                    entry_point,
-                    group,
-                    position,
-                    selected: position < count,
-                    address: signer.address,
-                    kms_key_id: signer.kms_key_id.clone(),
-                    nonce: input.nonces.get(&signer.address).copied().unwrap_or(0),
-                    balance,
-                    top_up: input.thresholds.map(|t| top_up(balance, t)),
-                });
+    let all = mapped_keys(input.mapping, input.counts)
+        .into_iter()
+        .map(|key| {
+            let balance = balance(&key.address);
+            SignerRow {
+                entry_point: key.entry_point,
+                group: key.group,
+                position: key.position,
+                selected: key.selected,
+                nonce: input.nonces.get(&key.address).copied().unwrap_or(0),
+                address: key.address,
+                kms_key_id: key.kms_key_id,
+                balance,
+                top_up: input.thresholds.map(|t| top_up(balance, t)),
             }
-        }
-    }
+        })
+        .collect::<Vec<_>>();
 
     let fill_of = |rows: &mut dyn Iterator<Item = &SignerRow>| -> Option<U256> {
         input.thresholds.map(|_| {
@@ -373,52 +314,12 @@ pub(super) fn build_report(input: &ReportInput<'_>, filter: &Filter) -> Report {
     }
 }
 
-/// Ether amount without trailing zeros, e.g. `0.1` or `0.0`.
-fn eth(amount: U256) -> String {
-    let formatted = format_ether(amount);
-    match formatted.split_once('.') {
-        Some((whole, fraction)) => {
-            let fraction = fraction.trim_end_matches('0');
-            if fraction.is_empty() {
-                format!("{whole}.0")
-            } else {
-                format!("{whole}.{fraction}")
-            }
-        }
-        None => formatted,
-    }
-}
-
 fn counts_string(counts: &[(EntryPointVersion, usize)]) -> String {
     counts
         .iter()
         .map(|(ep, n)| format!("{}={n}", entry_point_name(*ep)))
         .collect::<Vec<_>>()
         .join(",")
-}
-
-/// Left-aligned columns separated by two spaces, without trailing whitespace.
-fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let mut widths = headers.iter().map(|h| h.len()).collect::<Vec<_>>();
-    for row in rows {
-        for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.len());
-        }
-    }
-    let line = |cells: Vec<&str>| {
-        let mut line = String::new();
-        for (cell, width) in cells.iter().zip(&widths) {
-            let _ = write!(line, "{cell:<width$}  ");
-        }
-        line.trim_end().to_string()
-    };
-    let mut out = line(headers.to_vec());
-    out.push('\n');
-    for row in rows {
-        out.push_str(&line(row.iter().map(String::as_str).collect()));
-        out.push('\n');
-    }
-    out
 }
 
 fn yes_no(value: bool) -> String {
@@ -546,19 +447,6 @@ pub(super) fn render_text(report: &Report) -> String {
     }
 
     out
-}
-
-/// Adds `<name>` (ether) and `<name>Wei` to `object`.
-fn insert_amount(object: &mut Map<String, Value>, name: &str, amount: U256) {
-    object.insert(name.to_string(), Value::String(eth(amount)));
-    object.insert(format!("{name}Wei"), Value::String(amount.to_string()));
-}
-
-fn object(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(map) => map,
-        _ => unreachable!("json! object literal"),
-    }
 }
 
 /// One JSON object per line. Every object has a `record` field, which log lines don't,
@@ -948,39 +836,5 @@ v0.7         a      1    no        {}  00000000-0000-4000-8000-000000000004  1  
             v07_a[0], v07_a[1]
         );
         assert_eq!(render_text(&report), expected);
-    }
-
-    #[test]
-    fn eth_trims_trailing_zeros() {
-        assert_eq!(eth(U256::ZERO), "0.0");
-        assert_eq!(eth(ether("1")), "1.0");
-        assert_eq!(eth(ether("0.05")), "0.05");
-        assert_eq!(eth(U256::from(1)), "0.000000000000000001");
-    }
-
-    /// A writer whose writes fail with `kind`.
-    struct FailingWriter(ErrorKind);
-
-    impl io::Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::from(self.0))
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn write_output_ignores_a_closed_pipe_only() {
-        let mut out = Vec::new();
-        write_output(&mut out, "line\n").unwrap();
-        assert_eq!(out, b"line\n");
-
-        write_output(&mut FailingWriter(ErrorKind::BrokenPipe), "line\n").unwrap();
-
-        let err =
-            write_output(&mut FailingWriter(ErrorKind::PermissionDenied), "line\n").unwrap_err();
-        assert!(err.to_string().contains("should write the report"), "{err}");
     }
 }

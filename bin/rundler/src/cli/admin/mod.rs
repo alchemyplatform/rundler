@@ -23,6 +23,7 @@ mod defund_signers;
 mod fund_signers;
 mod list_mapped_signers;
 mod list_signers;
+mod mapped;
 
 #[derive(Debug, Parser)]
 pub(crate) struct AdminCliArgs {
