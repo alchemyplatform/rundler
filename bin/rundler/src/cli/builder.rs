@@ -17,10 +17,10 @@ use alloy_primitives::Address;
 use anyhow::Context;
 use clap::Args;
 use rundler_builder::{
-    self, BloxrouteSenderArgs, BuilderEvent, BuilderEventKind, BuilderSettings, BuilderTask,
-    BuilderTaskArgs, EntryPointBuilderSettings, FallbackSenderArgs, FlashbotsSenderArgs,
-    LocalBuilderBuilder, PolygonPrivateArgs, RawSenderArgs, SkipReason, TransactionSenderArgs,
-    TransactionSenderKind, WorkerLayout,
+    self, BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT, BloxrouteSenderArgs, BuilderEvent,
+    BuilderEventKind, BuilderSettings, BuilderTask, BuilderTaskArgs, EntryPointBuilderSettings,
+    FallbackSenderArgs, FlashbotsSenderArgs, LocalBuilderBuilder, PolygonPrivateArgs,
+    RawSenderArgs, SkipReason, TransactionSenderArgs, TransactionSenderKind, WorkerLayout,
 };
 use rundler_pbh::PbhSubmissionProxy;
 use rundler_pool::RemotePoolClient;
@@ -32,11 +32,14 @@ use rundler_task::{
     server::{connect_with_retries_shutdown, format_socket_addr},
 };
 use rundler_types::{
-    EntryPointVersion,
-    chain::{ChainSpec, ContractRegistry},
+    EntryPointVersion, TX_MAX_GAS_LIMIT,
+    chain::{ChainSpec, ContractRegistry, ForkActivation},
     proxy::SubmissionProxy,
 };
-use rundler_utils::emit::{self, EVENT_CHANNEL_CAPACITY, WithEntryPoint};
+use rundler_utils::{
+    emit::{self, EVENT_CHANNEL_CAPACITY, WithEntryPoint},
+    math,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::sync::broadcast;
@@ -353,6 +356,10 @@ impl BuilderArgs {
         let alloy_network_config = AlloyNetworkConfig::try_from(common)?;
 
         let bundle_limits = common.bundle_limits(&chain_spec);
+        check_single_op_state_gas_headroom(
+            &chain_spec,
+            bundle_limits.max_bundle_execution_gas_limit,
+        )?;
 
         tracing::info!(
             "Builder bundle limits: Chain transaction gas limit: {}. Target bundle gas: {}. Max bundle gas: {}",
@@ -645,6 +652,46 @@ pub fn is_nonspammy_event(event: &WithEntryPoint<BuilderEvent>) -> bool {
     true
 }
 
+/// Checks, on a chain with Glamsterdam, that an op bundled alone fits its transaction.
+///
+/// The builder lets such an op go over `max_bundle_gas` by its state gas, since admission and gas
+/// estimation cap its computation gas without it. With the builder's gas overhead, the transaction
+/// must still fit the chain's transaction gas limit, and 2^24: above 2^24 it would get an EIP-8037
+/// state-gas reservoir, which would pay for state that the op's limits pay for in a metered bundle.
+fn check_single_op_state_gas_headroom(
+    chain_spec: &ChainSpec,
+    max_bundle_gas: u128,
+) -> anyhow::Result<()> {
+    if chain_spec.glamsterdam_activation == ForkActivation::Never {
+        return Ok(());
+    }
+    // The most state gas an op can have (`UserOperation::state_pre_verification_gas`), before or
+    // after activation
+    let max_state_gas = u128::from(
+        chain_spec
+            .pre_glamsterdam_gas_schedule()
+            .zero_deposit_refund_gas
+            .max(
+                chain_spec
+                    .glamsterdam_gas_schedule()
+                    .zero_deposit_refund_gas,
+            ),
+    );
+    let tx_gas = math::increase_by_percent(
+        max_bundle_gas.saturating_add(max_state_gas),
+        BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT,
+    );
+    let tx_gas_limit = chain_spec
+        .transaction_gas_limit()
+        .min(u128::from(TX_MAX_GAS_LIMIT));
+    if tx_gas > tx_gas_limit {
+        anyhow::bail!(
+            "max_bundle_execution_gas ({max_bundle_gas}) is too large on a chain with Glamsterdam: an op bundled alone may go over it by its state gas (up to {max_state_gas}), and its transaction then needs {tx_gas} gas with the {BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT}% overhead, above {tx_gas_limit}. Lower max_bundle_transaction_gas_limit_ratio"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, U256};
@@ -664,6 +711,33 @@ mod tests {
 
     fn builder_args(args: &[&str]) -> BuilderArgs {
         TestCli::parse_from(std::iter::once("test").chain(args.iter().copied())).builder
+    }
+
+    #[test]
+    fn single_op_state_gas_headroom_is_checked_on_glamsterdam_chains() {
+        let spec = |glamsterdam_activation| ChainSpec {
+            glamsterdam_activation,
+            transaction_gas_limit: TX_MAX_GAS_LIMIT,
+            ..Default::default()
+        };
+        let cap = |ratio| spec(ForkActivation::Never).transaction_gas_limit_mult(ratio);
+
+        // Without Glamsterdam nothing is checked
+        assert!(
+            check_single_op_state_gas_headroom(&spec(ForkActivation::Never), cap(0.95)).is_ok()
+        );
+        // With Glamsterdam scheduled or active, 0.95 of 2^24 fits with the gas overhead, but not
+        // with the refund write's state gas as well. The default 0.9 leaves room for it.
+        for activation in [ForkActivation::Genesis, ForkActivation::Timestamp(u64::MAX)] {
+            let cs = spec(activation);
+            assert!(check_single_op_state_gas_headroom(&cs, cap(0.9)).is_ok());
+            let err = check_single_op_state_gas_headroom(&cs, cap(0.95)).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("max_bundle_execution_gas (15938355) is too large"),
+                "{err}"
+            );
+        }
     }
 
     const GOLDEN_MAPPING: &str = concat!(

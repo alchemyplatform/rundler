@@ -479,6 +479,8 @@ where
         // Compute the worst case total gas limit by assuming the UO is in its own bundle and that its
         // paymaster requires a post-op, matching the largest gas limit the builder can size it with.
         // This is conservative and potentially may invalidate some very large UOs that would otherwise be valid.
+        // The UO's state gas (`state_pre_verification_gas`) is left out: it depends on state at
+        // bundle time, and the builder lets a UO bundled alone go over the cap by it.
         let gas_limit = op.bundle_computation_gas_limit_with_post_op(chain_spec, Some(1), true);
         if gas_limit > max_bundle_execution_gas {
             violations.push(PrecheckViolation::TotalGasLimitTooHigh(

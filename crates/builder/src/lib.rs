@@ -30,6 +30,7 @@ pub use bundle_metrics::{
 };
 
 mod bundle_proposer;
+pub use bundle_proposer::BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT;
 mod bundle_sender;
 mod delegation_sender;
 
