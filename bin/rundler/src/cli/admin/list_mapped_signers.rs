@@ -17,7 +17,11 @@
 //! funding key addresses from KMS public keys. It never builds a signer manager, takes a
 //! lock or signs anything, and it does not report which funding group a pod holds.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    io::{self, ErrorKind},
+};
 
 use alloy_primitives::{Address, U256, utils::format_ether};
 use anyhow::{Context, bail};
@@ -127,8 +131,16 @@ pub(super) async fn list_mapped_signers(
     } else {
         render_text(&report)
     };
-    print!("{output}");
-    Ok(())
+    write_output(&mut io::stdout().lock(), &output)
+}
+
+/// Write the report. A closed pipe (for example `| head`, or `jq` exiting early) ends the
+/// command quietly instead of panicking, as `print!` would.
+fn write_output<W: io::Write>(out: &mut W, output: &str) -> anyhow::Result<()> {
+    match out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result.context("should write the report to stdout"),
+    }
 }
 
 /// A funding key: the `i`th key in `SIGNER_AWS_KMS_KEY_IDS` funds group `i`.
@@ -944,5 +956,31 @@ v0.7         a      1    no        {}  00000000-0000-4000-8000-000000000004  1  
         assert_eq!(eth(ether("1")), "1.0");
         assert_eq!(eth(ether("0.05")), "0.05");
         assert_eq!(eth(U256::from(1)), "0.000000000000000001");
+    }
+
+    /// A writer whose writes fail with `kind`.
+    struct FailingWriter(ErrorKind);
+
+    impl io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_output_ignores_a_closed_pipe_only() {
+        let mut out = Vec::new();
+        write_output(&mut out, "line\n").unwrap();
+        assert_eq!(out, b"line\n");
+
+        write_output(&mut FailingWriter(ErrorKind::BrokenPipe), "line\n").unwrap();
+
+        let err =
+            write_output(&mut FailingWriter(ErrorKind::PermissionDenied), "line\n").unwrap_err();
+        assert!(err.to_string().contains("should write the report"), "{err}");
     }
 }
