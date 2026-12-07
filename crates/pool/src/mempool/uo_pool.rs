@@ -124,18 +124,31 @@ where
         });
     }
 
+    /// Releases the paymaster liability and throttle tracking of every operation the pool
+    /// has dropped without mining. Must be called, with the state lock held, after any pool
+    /// call that can remove operations.
+    fn release_removed_operations(&self, state: &mut UoPoolState<EP::DAGasOracleSync>) {
+        for (hash, id) in state.pool.take_removed_operations() {
+            state.throttled_ops.remove(&hash);
+            // A replacement shares the id of the op it replaced and keeps its own liability.
+            if state.pool.get_operation_by_id(&id).is_none() {
+                self.paymaster.remove_operation(&id);
+            }
+        }
+    }
+
     fn remove_operations_with_reason(&self, hashes: &[B256], reason: OpRemovalReason) {
         let mut count: u64 = 0;
         let mut removed_hashes = vec![];
         {
             let mut state = self.state.write();
             for hash in hashes {
-                if let Some(op) = state.pool.remove_operation_by_hash(*hash) {
-                    self.paymaster.remove_operation(&op.uo.id());
+                if state.pool.remove_operation_by_hash(*hash).is_some() {
                     count += 1;
                     removed_hashes.push(*hash);
                 }
             }
+            self.release_removed_operations(&mut state);
         }
 
         for hash in removed_hashes {
@@ -151,6 +164,7 @@ where
         let mut state = self.state.write();
         let block_number = state.block_number;
         let removed_op_hashes = state.pool.throttle_entity(entity, block_number);
+        self.release_removed_operations(&mut state);
 
         let count = removed_op_hashes.len();
         self.emit(OpPoolEvent::ThrottledEntity { entity });
@@ -168,7 +182,12 @@ where
     }
 
     fn remove_entity(&self, entity: Entity) {
-        let removed_op_hashes = self.state.write().pool.remove_entity(entity);
+        let removed_op_hashes = {
+            let mut state = self.state.write();
+            let removed = state.pool.remove_entity(entity);
+            self.release_removed_operations(&mut state);
+            removed
+        };
         let count = removed_op_hashes.len();
         self.emit(OpPoolEvent::RemovedEntity { entity });
         for op_hash in removed_op_hashes {
@@ -398,7 +417,12 @@ where
                     .unmine_actual_cost(&paymaster, op.actual_gas_cost);
             }
 
-            let pool_op = self.state.write().pool.unmine_operation(op);
+            let pool_op = {
+                let mut state = self.state.write();
+                let pool_op = state.pool.unmine_operation(op);
+                self.release_removed_operations(&mut state);
+                pool_op
+            };
 
             if let Some(po) = pool_op {
                 for entity_addr in po.entities().map(|e| e.address).unique() {
@@ -551,7 +575,6 @@ where
 
             for (hash, added_at_block) in to_remove {
                 state.pool.remove_operation_by_hash(hash);
-                state.throttled_ops.remove(&hash);
                 self.emit(OpPoolEvent::RemovedOp {
                     op_hash: hash,
                     reason: OpRemovalReason::ThrottledAndOld {
@@ -571,6 +594,7 @@ where
                 uo_fees,
                 base_fee,
             );
+            self.release_removed_operations(&mut state);
         }
     }
 
@@ -859,7 +883,9 @@ where
                 base_fee,
                 precheck_ret.required_pre_verification_gas,
                 precheck_ret.pvg_state,
-            )?;
+            );
+            self.release_removed_operations(&mut state);
+            let hash = hash?;
 
             if throttled {
                 state.throttled_ops.insert(hash);
@@ -870,6 +896,15 @@ where
         // Add op cost to pending paymaster balance
         // once the operation has been added to the pool
         self.paymaster.add_or_update_balance(&pool_op).await?;
+
+        // The op may have been evicted by another call before its cost was recorded. Hold the
+        // lock across the check and the cleanup so a concurrent resubmission can't be released.
+        {
+            let state = self.state.read();
+            if state.pool.get_operation_by_id(&pool_op.uo.id()).is_none() {
+                self.paymaster.remove_operation(&pool_op.uo.id());
+            }
+        }
 
         // Update reputation, handling replacement if needed
         if let Some(to_replace) = to_replace {
@@ -931,14 +966,12 @@ where
         let hash = po.uo.hash();
 
         // This can return none if the operation was removed by another thread
-        if self
-            .state
-            .write()
-            .pool
-            .remove_operation_by_hash(hash)
-            .is_none()
         {
-            return Ok(None);
+            let mut state = self.state.write();
+            if state.pool.remove_operation_by_hash(hash).is_none() {
+                return Ok(None);
+            }
+            self.release_removed_operations(&mut state);
         }
 
         self.emit(OpPoolEvent::RemovedOp {
@@ -1039,7 +1072,12 @@ where
 
     fn clear_state(&self, clear_mempool: bool, clear_paymaster: bool, clear_reputation: bool) {
         if clear_mempool {
-            self.state.write().pool.clear();
+            let mut state = self.state.write();
+            for op in state.pool.all_operations() {
+                self.paymaster.remove_operation(&op.uo.id());
+            }
+            state.pool.clear();
+            state.throttled_ops.clear();
         }
 
         if clear_paymaster {
@@ -2253,6 +2291,312 @@ mod tests {
 
         assert_eq!(pool.remove_op_by_id(&op.op.id()).unwrap().unwrap(), hash);
         check_ops(pool.best_operations(1, None).unwrap(), vec![]);
+    }
+
+    const PAYMASTER_CONFIRMED: u64 = 1_000_000;
+
+    fn create_paymaster_op(
+        paymaster: Address,
+        sender: Address,
+        nonce: usize,
+        max_fee_per_gas: u128,
+    ) -> OpWithErrors {
+        create_op_from_required(UserOperationRequiredFields {
+            sender,
+            nonce: U256::from(nonce),
+            max_fee_per_gas,
+            max_priority_fee_per_gas: max_fee_per_gas,
+            call_gas_limit: 10,
+            verification_gas_limit: 10,
+            pre_verification_gas: 10,
+            paymaster_and_data: paymaster.to_vec().into(),
+            ..Default::default()
+        })
+    }
+
+    fn paymaster_entry_point() -> MockEntryPointV0_6 {
+        let mut entrypoint = MockEntryPointV0_6::new();
+        entrypoint
+            .expect_balance_of()
+            .returning(|_, _| Ok(U256::from(PAYMASTER_CONFIRMED)));
+        entrypoint
+    }
+
+    /// Marks the op throttled, as `add_operation` does for a throttled entity.
+    fn mark_throttled<UP: UoPoolProvidersT, EP: ProvidersWithEntryPointT>(
+        pool: &UoPool<UP, EP>,
+        hash: B256,
+    ) {
+        pool.state.write().throttled_ops.insert(hash);
+    }
+
+    async fn assert_paymaster_released<UP: UoPoolProvidersT, EP: ProvidersWithEntryPointT>(
+        pool: &UoPool<UP, EP>,
+        paymaster: Address,
+    ) {
+        let balance = pool.paymaster.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(balance.confirmed_balance, U256::from(PAYMASTER_CONFIRMED));
+        assert_eq!(balance.pending_balance, balance.confirmed_balance);
+        assert_eq!(pool.paymaster.tracked_op_count(), 0);
+        assert!(pool.state.read().throttled_ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_remove_by_id_releases_paymaster() {
+        let paymaster = Address::random();
+        let op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        let pool = create_pool_with_entry_point(vec![op.clone()], paymaster_entry_point());
+
+        let hash = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await
+            .unwrap();
+        let held = pool.paymaster.paymaster_balance(paymaster).await.unwrap();
+        assert!(held.pending_balance < held.confirmed_balance);
+
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 11,
+            ..Default::default()
+        })
+        .await;
+        mark_throttled(&pool, hash);
+        assert_eq!(pool.remove_op_by_id(&op.op.id()).unwrap().unwrap(), hash);
+
+        assert_paymaster_released(&pool, paymaster).await;
+    }
+
+    #[tokio::test]
+    async fn test_mined_op_settles_cost_after_release() {
+        let paymaster = Address::random();
+        let op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        let pool = create_pool_with_entry_point(vec![op.clone()], paymaster_entry_point());
+
+        let hash = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await
+            .unwrap();
+        // Released while its bundle is in flight, then the bundle is mined.
+        pool.remove_operations(&[hash]);
+        assert_eq!(pool.paymaster.tracked_op_count(), 0);
+
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 1,
+            mined_ops: vec![MinedOp {
+                entry_point: pool.config.entry_point,
+                hash,
+                sender: op.op.sender(),
+                nonce: op.op.nonce(),
+                actual_gas_cost: U256::from(10),
+                paymaster: Some(paymaster),
+                success: true,
+                actual_gas_used: U256::ZERO,
+            }],
+            ..Default::default()
+        })
+        .await;
+
+        let balance = pool.paymaster.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(
+            balance.confirmed_balance,
+            U256::from(PAYMASTER_CONFIRMED - 10)
+        );
+        assert_eq!(balance.pending_balance, balance.confirmed_balance);
+    }
+
+    #[tokio::test]
+    async fn test_remove_entity_releases_paymaster() {
+        let paymaster = Address::random();
+        let sender = Address::random();
+        let ops = vec![
+            create_paymaster_op(paymaster, sender, 0, 5),
+            create_paymaster_op(paymaster, sender, 1, 5),
+        ];
+        let pool = create_pool_with_entry_point(ops.clone(), paymaster_entry_point());
+
+        for op in &ops {
+            let hash = pool
+                .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+                .await
+                .unwrap();
+            mark_throttled(&pool, hash);
+        }
+
+        pool.remove_entity(Entity::account(sender));
+
+        assert!(pool.all_operations(usize::MAX).is_empty());
+        assert_paymaster_released(&pool, paymaster).await;
+    }
+
+    #[tokio::test]
+    async fn test_throttle_entity_releases_paymaster() {
+        let paymaster = Address::random();
+        let sender = Address::random();
+        let ops = vec![
+            create_paymaster_op(paymaster, sender, 0, 5),
+            create_paymaster_op(paymaster, sender, 1, 5),
+        ];
+        let mut config = default_config();
+        config.throttled_entity_mempool_count = 0;
+        let pool = create_pool_with_entry_point_config(
+            config,
+            ops.clone(),
+            paymaster_entry_point(),
+            MempoolConfig::default(),
+        );
+
+        for op in &ops {
+            let hash = pool
+                .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+                .await
+                .unwrap();
+            mark_throttled(&pool, hash);
+        }
+
+        pool.throttle_entity(Entity::account(sender));
+
+        assert!(pool.all_operations(usize::MAX).is_empty());
+        assert_paymaster_released(&pool, paymaster).await;
+    }
+
+    #[tokio::test]
+    async fn test_throttled_and_old_releases_paymaster() {
+        let paymaster = Address::random();
+        let op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        let pool = create_pool_with_entry_point(vec![op.clone()], paymaster_entry_point());
+
+        let hash = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await
+            .unwrap();
+        mark_throttled(&pool, hash);
+
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 100,
+            ..Default::default()
+        })
+        .await;
+
+        assert!(pool.all_operations(usize::MAX).is_empty());
+        assert_paymaster_released(&pool, paymaster).await;
+    }
+
+    #[tokio::test]
+    async fn test_expiry_releases_paymaster() {
+        let paymaster = Address::random();
+        let mut op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        op.valid_time_range = ValidTimeRange {
+            valid_after: 0.into(),
+            valid_until: 10.into(),
+        };
+        let pool = create_pool_with_entry_point(vec![op.clone()], paymaster_entry_point());
+
+        let hash = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await
+            .unwrap();
+        mark_throttled(&pool, hash);
+
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_timestamp: 11.into(),
+            ..ChainUpdate::default()
+        })
+        .await;
+
+        assert!(pool.all_operations(usize::MAX).is_empty());
+        assert_paymaster_released(&pool, paymaster).await;
+    }
+
+    #[tokio::test]
+    async fn test_size_eviction_releases_paymaster() {
+        let paymaster = Address::random();
+        let ops = (0..100)
+            .map(|i| create_paymaster_op(paymaster, Address::random(), 0, i + 1))
+            .collect::<Vec<_>>();
+        let pool = create_pool_with_entry_point(ops.clone(), paymaster_entry_point());
+
+        for op in &ops {
+            pool.add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+                .await
+                .unwrap();
+        }
+
+        // Ascending fees: each new op evicts the cheapest op once the pool is full
+        let in_pool = pool.all_operations(usize::MAX);
+        assert!(!in_pool.is_empty() && in_pool.len() < ops.len());
+        let expected_pending = in_pool
+            .iter()
+            .fold(U256::ZERO, |acc, po| acc + po.uo.max_gas_cost());
+
+        let balance = pool.paymaster.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(
+            balance.confirmed_balance - balance.pending_balance,
+            expected_pending
+        );
+        assert_eq!(pool.paymaster.tracked_op_count(), in_pool.len());
+    }
+
+    #[tokio::test]
+    async fn test_size_eviction_of_new_op_releases_paymaster() {
+        let paymaster = Address::random();
+        let mut config = default_config();
+        config.max_size_of_pool_bytes = 0;
+        let op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        let pool = create_pool_with_entry_point_config(
+            config,
+            vec![op.clone()],
+            paymaster_entry_point(),
+            MempoolConfig::default(),
+        );
+
+        let ret = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await;
+        assert!(matches!(ret, Err(MempoolError::DiscardedOnInsert)));
+
+        assert_eq!(pool.paymaster.tracked_op_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_replacement_keeps_paymaster_liability() {
+        let paymaster = Address::random();
+        let sender = Address::random();
+        let op = create_paymaster_op(paymaster, sender, 0, 5);
+        let replacement = create_paymaster_op(paymaster, sender, 0, 6);
+        let pool = create_pool_with_entry_point(
+            vec![op.clone(), replacement.clone()],
+            paymaster_entry_point(),
+        );
+
+        for op in [&op, &replacement] {
+            pool.add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+                .await
+                .unwrap();
+        }
+
+        let balance = pool.paymaster.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(
+            balance.confirmed_balance - balance.pending_balance,
+            replacement.op.max_gas_cost()
+        );
+        assert_eq!(pool.paymaster.tracked_op_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_clear_state_releases_paymaster() {
+        let paymaster = Address::random();
+        let op = create_paymaster_op(paymaster, Address::random(), 0, 5);
+        let pool = create_pool_with_entry_point(vec![op.clone()], paymaster_entry_point());
+
+        let hash = pool
+            .add_operation(OperationOrigin::Local, op.op.clone(), default_perms())
+            .await
+            .unwrap();
+        mark_throttled(&pool, hash);
+
+        pool.clear_state(true, false, false);
+
+        assert!(pool.all_operations(usize::MAX).is_empty());
+        assert_paymaster_released(&pool, paymaster).await;
     }
 
     #[tokio::test]

@@ -211,6 +211,11 @@ where
         self.state.read().paymaster_addresses()
     }
 
+    #[cfg(test)]
+    pub(crate) fn tracked_op_count(&self) -> usize {
+        self.state.read().user_op_fees.len()
+    }
+
     pub(crate) fn unmine_actual_cost(&self, paymaster: &Address, actual_cost: U256) {
         self.state
             .write()
@@ -308,19 +313,23 @@ impl PaymasterTrackerInner {
     }
 
     fn update_paymaster_balance_from_mined_op(&mut self, mined_op: &MinedOp) {
-        let id = mined_op.id();
+        let op_fee = self.user_op_fees.remove(&mined_op.id());
 
-        if let Some(op_fee) = self.user_op_fees.get(&id) {
-            if let Some(paymaster_balance) = self.paymaster_balances.get(&op_fee.paymaster) {
-                paymaster_balance.confirmed = paymaster_balance
-                    .confirmed
-                    .saturating_sub(mined_op.actual_gas_cost);
+        // The gas cost is spent on chain even if the pool already released this op's fee entry
+        // (e.g. it was evicted while its bundle was in flight).
+        if let Some(paymaster) = mined_op.paymaster.or(op_fee.as_ref().map(|f| f.paymaster))
+            && let Some(paymaster_balance) = self.paymaster_balances.get(&paymaster)
+        {
+            paymaster_balance.confirmed = paymaster_balance
+                .confirmed
+                .saturating_sub(mined_op.actual_gas_cost);
+        }
 
-                paymaster_balance.pending =
-                    paymaster_balance.pending.saturating_sub(op_fee.max_op_cost);
-            }
-
-            self.user_op_fees.remove(&id);
+        if let Some(op_fee) = op_fee
+            && let Some(paymaster_balance) = self.paymaster_balances.get(&op_fee.paymaster)
+        {
+            paymaster_balance.pending =
+                paymaster_balance.pending.saturating_sub(op_fee.max_op_cost);
         }
     }
 
@@ -952,6 +961,70 @@ mod tests {
                 .saturating_sub(pending_paymaster_balance)
                 .saturating_sub(max_op_cost),
         );
+    }
+
+    fn mined_op_for(po: &PoolOperation, paymaster: Address, actual_gas_cost: u64) -> MinedOp {
+        MinedOp {
+            hash: po.uo.hash(),
+            entry_point: Address::ZERO,
+            sender: po.uo.sender(),
+            nonce: po.uo.nonce(),
+            actual_gas_cost: U256::from(actual_gas_cost),
+            paymaster: Some(paymaster),
+            success: true,
+            actual_gas_used: U256::ZERO,
+        }
+    }
+
+    fn paymaster_pool_op(paymaster: Address) -> PoolOperation {
+        demo_pool_op(
+            UserOperationBuilder::new(
+                &ChainSpec::default(),
+                UserOperationRequiredFields {
+                    sender: Address::random(),
+                    nonce: U256::ZERO,
+                    call_gas_limit: 100,
+                    verification_gas_limit: 100,
+                    pre_verification_gas: 100,
+                    max_fee_per_gas: 1,
+                    paymaster_and_data: paymaster.to_vec().into(),
+                    ..Default::default()
+                },
+            )
+            .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn mined_op_settles_confirmed_balance_without_fee_entry() {
+        let tracker = new_paymaster_tracker();
+        let paymaster = Address::random();
+        let po = paymaster_pool_op(paymaster);
+
+        tracker.add_or_update_balance(&po).await.unwrap();
+        // The pool released the op (e.g. eviction) while its bundle was in flight.
+        tracker.remove_operation(&po.uo.id());
+
+        tracker.update_paymaster_balance_from_mined_op(&mined_op_for(&po, paymaster, 40));
+
+        let balance = tracker.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(balance.confirmed_balance, U256::from(960));
+        assert_eq!(balance.pending_balance, U256::from(960));
+    }
+
+    #[tokio::test]
+    async fn mined_op_with_fee_entry_releases_liability_and_settles_cost() {
+        let tracker = new_paymaster_tracker();
+        let paymaster = Address::random();
+        let po = paymaster_pool_op(paymaster);
+
+        tracker.add_or_update_balance(&po).await.unwrap();
+        tracker.update_paymaster_balance_from_mined_op(&mined_op_for(&po, paymaster, 40));
+
+        let balance = tracker.paymaster_balance(paymaster).await.unwrap();
+        assert_eq!(balance.confirmed_balance, U256::from(960));
+        assert_eq!(balance.pending_balance, U256::from(960));
+        assert_eq!(tracker.tracked_op_count(), 0);
     }
 
     #[tokio::test]

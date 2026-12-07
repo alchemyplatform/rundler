@@ -132,6 +132,8 @@ pub(crate) struct PoolInner<D> {
     metrics: PoolMetrics,
     /// Event sender
     event_sender: broadcast::Sender<WithEntryPoint<PoolEvent>>,
+    /// Operations removed without being mined, awaiting `take_removed_operations`
+    removed_operations: Vec<(B256, UserOperationId)>,
 }
 
 impl<D> PoolInner<D>
@@ -173,6 +175,7 @@ where
             gas_schedule_id: None,
             metrics,
             event_sender,
+            removed_operations: Vec::new(),
         }
     }
 
@@ -742,6 +745,12 @@ where
         self.remove_operation_internal(hash, None)
     }
 
+    /// Drains the (hash, id) of every operation removed since the last call
+    /// for any reason other than being mined.
+    pub(crate) fn take_removed_operations(&mut self) -> Vec<(B256, UserOperationId)> {
+        std::mem::take(&mut self.removed_operations)
+    }
+
     // STO-040
     pub(crate) fn check_multiple_roles_violation(
         &self,
@@ -898,6 +907,7 @@ where
         self.pending_bundles_by_uo.clear();
         self.pending_bundles_by_builder.clear();
         self.count_by_address.clear();
+        self.removed_operations.clear();
         self.pool_size = SizeTracker::default();
         self.cache_size = SizeTracker::default();
         self.update_metrics();
@@ -1073,6 +1083,8 @@ where
                 .insert(hash, (op.clone(), block_number));
             self.mined_hashes_with_block_numbers
                 .insert((block_number, hash));
+        } else {
+            self.removed_operations.push((hash, *id));
         }
 
         for e in op.po.entities() {
@@ -1587,6 +1599,36 @@ mod tests {
         assert!(pool.by_hash.is_empty());
         assert!(pool.by_id.is_empty());
         assert!(pool.best.is_empty());
+    }
+
+    #[test]
+    fn take_removed_operations_excludes_mined() {
+        let mut pool = pool();
+        let removed = create_op(Address::random(), 0, 1);
+        let mined = create_op(Address::random(), 0, 2);
+        let removed_hash = pool.add_operation(removed.clone(), 0, 0).unwrap();
+        let mined_hash = pool.add_operation(mined.clone(), 0, 0).unwrap();
+
+        pool.remove_operation_by_hash(removed_hash);
+        pool.mine_operation(
+            &MinedOp {
+                paymaster: None,
+                actual_gas_cost: U256::ZERO,
+                hash: mined_hash,
+                entry_point: pool.config.entry_point,
+                sender: mined.uo.sender(),
+                nonce: mined.uo.nonce(),
+                success: true,
+                actual_gas_used: U256::ZERO,
+            },
+            1,
+        );
+
+        assert_eq!(
+            pool.take_removed_operations(),
+            vec![(removed_hash, removed.uo.id())]
+        );
+        assert!(pool.take_removed_operations().is_empty());
     }
 
     #[test]
