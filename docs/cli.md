@@ -368,9 +368,29 @@ The mapping file is a JSON array with one entry per signer key:
 - Addresses and KMS key ids must be unique, and for each entry point the three groups must have the same number of keys.
 - Rundler locks one funding key, and for each entry point registers the first `N` keys of that entry point and group in file order, where `N` comes from `--signer.counts`. It refuses to start if a key's KMS address differs from the address in the file.
 - Only append new entries to the file. Reordering or changing existing entries moves keys between entry points or groups.
-- The `admin list-signers`, `fund-signers` and `defund-signers` commands don't support the mapping layout yet and refuse to run with `--signer.layout mapping`.
+- The `admin fund-signers` and `defund-signers` commands don't support the mapping layout yet and refuse to run with `--signer.layout mapping`. `admin list-signers` supports it, see below.
 
 When funding is enabled, Rundler will run a background process that will fund keys whose balance has fallen below `fund_below` with a transaction from the funding key that increases their balance to `fund_to`.
+
+#### Listing mapped signers
+
+`rundler admin list-signers` with `--signer.layout mapping` reads the same signer settings as a node (`--signer.mapping_path`, `--signer.counts`, the three funding keys in `--signer.aws_kms_key_ids`, `--enabled_entry_points` and, optionally, `--signer.fund_below` and `--signer.fund_to`). It checks the mapping against them like a node does at startup, then prints:
+
+- **Funding keys:** for each group, the funding key's address (from its KMS public key), its balance and its fill: what a node holding that group would send at startup to top up its selected keys, by the funding rule above. Gas is not included. A key whose balance is below its fill is marked `SHORT`.
+- **Summary:** for each entry point and group, the number of keys, how many are selected (the first `N` from `--signer.counts`), how many were never used (nonce 0), how many selected keys are below `fund_below`, the total balance and the fill.
+- **Signers** (with `--keys` or any filter): one row per key with its position, whether it is selected, address, KMS key id, nonce, balance and top-up.
+
+Filters: `--entry-point v0.6,v0.7`, `--group a,b` and `--selected-only`. `--count` is not used; `--signer.counts` sets the counts. Fill and top-up amounts are left out unless both `fund_below` and `fund_to` are set.
+
+The command is read-only: it signs nothing, takes no lock and doesn't need Redis. It reads signer addresses from the mapping file and calls KMS only for the funding keys' public keys. It does not show which group a running node holds.
+
+With `--log.json` (`LOG_JSON=true`) the output is one JSON object per line. Every object has a `record` field (`config`, `fundingKey`, `summary` or `signer`), so `jq 'select(.record)'` separates it from JSON log lines. Amounts are strings in ether, with a `…Wei` twin in wei.
+
+```sh
+$ ./rundler admin list-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_below 0.05 --signer.fund_to 0.1 --group b --selected-only
+```
 
 ## Example Usage
 

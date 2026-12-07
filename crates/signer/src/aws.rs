@@ -64,6 +64,13 @@ pub(crate) async fn create_signers_from_key_ids(
     Ok(signers)
 }
 
+/// Addresses of KMS keys, in order, read from their public keys. Needs only
+/// `kms:GetPublicKey`; nothing is signed.
+pub async fn kms_key_addresses(key_ids: Vec<String>, chain_id: u64) -> Result<Vec<Address>> {
+    let signers = create_signers_from_key_ids(key_ids, chain_id).await?;
+    Ok(signers.iter().map(TxSigner::address).collect())
+}
+
 pub(crate) async fn create_signer_from_key_id(key_id: String, chain_id: u64) -> Result<AwsSigner> {
     #[allow(deprecated)] // keep the pinned SDK behavior version
     let config = aws_config::load_defaults(BehaviorVersion::v2025_01_17()).await;
