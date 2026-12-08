@@ -284,7 +284,8 @@ where
         );
         // alloy's `call` defaults to `pending`, which includes the node's txpool. A builder
         // transaction that is still pending there, e.g. a replacement that later loses to the
-        // original, would make its ops fail with AA25 here and get them rejected.
+        // original, would make its ops fail with AA25 here, and the proposer would remove them
+        // from the pool.
         let res = self
             .i_entry_point
             .provider()
