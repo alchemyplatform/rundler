@@ -244,8 +244,8 @@ mod tests {
         },
     };
     use rundler_types::{
-        EntryPointVersion, UserOperation as _, authorization::Eip7702Auth, chain::ChainSpec,
-        da::DAGasOracleType, v0_6, v0_7,
+        EntryPointVersion, GasFees, UserOperation as _, UserOpsPerAggregator,
+        authorization::Eip7702Auth, chain::ChainSpec, da::DAGasOracleType, v0_6, v0_7,
     };
     use serde_json::{Value, json};
     use tiny_http::{Response, Server};
@@ -255,13 +255,100 @@ mod tests {
         handle_ops_calldata_is_compact, is_base_fee_too_low,
     };
     use crate::{
-        AlloyEntryPointV0_6, AlloyEntryPointV0_7, AlloyEvmProvider, AnyNetwork, EvmProvider,
-        GethDebugTracingCallOptions, SimulationProvider, SimulationTransactionRequest,
-        StateOverride, ZeroDAGasOracle, decode_v0_6_ops_from_calldata,
-        decode_v0_7_ops_from_calldata,
+        AlloyEntryPointV0_6, AlloyEntryPointV0_7, AlloyEvmProvider, AnyNetwork, BundleHandler,
+        EvmProvider, GethDebugTracingCallOptions, HandleOpsOut, SimulationProvider,
+        SimulationTransactionRequest, StateOverride, ZeroDAGasOracle,
+        decode_v0_6_ops_from_calldata, decode_v0_7_ops_from_calldata,
     };
 
     const VERIFICATION_GAS: u64 = 5_000_000;
+
+    #[tokio::test]
+    async fn handle_ops_check_runs_on_latest_block() {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr()).parse().unwrap();
+        let worker = thread::spawn(move || {
+            let mut params = vec![];
+            for _ in 0..2 {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap()
+                    .unwrap();
+                let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+                let response = json!({"jsonrpc": "2.0", "id": body["id"], "result": "0x"});
+                request
+                    .respond(Response::from_string(response.to_string()))
+                    .unwrap();
+                params.push((body["method"].clone(), body["params"].clone()));
+            }
+            params
+        });
+        let chain_spec = ChainSpec::default();
+        let provider = RootProvider::<AnyNetwork>::new_http(url);
+
+        let ep_v06 = AlloyEntryPointV0_6::new(
+            chain_spec.clone(),
+            VERIFICATION_GAS,
+            10_000_000,
+            10_000_000,
+            5_000_000,
+            provider.clone(),
+            ZeroDAGasOracle,
+        );
+        let op_v06 = v0_6::UserOperationBuilder::from_contract(
+            &chain_spec,
+            ContractUserOperation::default(),
+        )
+        .unwrap()
+        .build();
+        call_handle_ops_with_one_op(&ep_v06, op_v06).await;
+
+        let ep_v07 = AlloyEntryPointV0_7::new(
+            chain_spec.clone(),
+            EntryPointVersion::V0_7,
+            VERIFICATION_GAS,
+            10_000_000,
+            10_000_000,
+            5_000_000,
+            provider,
+            ZeroDAGasOracle,
+        );
+        let op_v07 = v0_7::UserOperationBuilder::from_packed(
+            PackedUserOperation::default(),
+            &chain_spec,
+            EntryPointVersion::V0_7,
+            None,
+        )
+        .unwrap()
+        .build();
+        call_handle_ops_with_one_op(&ep_v07, op_v07).await;
+
+        // `pending` would include the builder's own unmined transactions.
+        for (method, params) in worker.join().unwrap() {
+            assert_eq!(method, "eth_call");
+            assert_eq!(params[1], "latest");
+        }
+    }
+
+    async fn call_handle_ops_with_one_op<B: BundleHandler>(ep: &B, op: B::UO) {
+        let ops = vec![UserOpsPerAggregator {
+            user_ops: vec![op],
+            aggregator: Address::ZERO,
+            signature: Bytes::new(),
+        }];
+        let out = ep
+            .call_handle_ops(
+                ops,
+                Address::ZERO,
+                1_000_000,
+                GasFees::default(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(out, HandleOpsOut::Success));
+    }
 
     #[tokio::test]
     async fn validation_rpc_preserves_nitro_option_and_revert_decoding() {

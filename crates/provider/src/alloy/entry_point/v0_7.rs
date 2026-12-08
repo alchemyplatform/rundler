@@ -335,7 +335,15 @@ where
             proxy,
             self.chain_spec.id,
         );
-        let res = self.i_entry_point.provider().call(tx.into()).await;
+        // alloy's `call` defaults to `pending`, which includes the node's txpool. A builder
+        // transaction that is still pending there, e.g. a replacement that later loses to the
+        // original, would make its ops fail with AA25 here and get them rejected.
+        let res = self
+            .i_entry_point
+            .provider()
+            .call(tx.into())
+            .block(BlockId::latest())
+            .await;
 
         match res {
             Ok(_) => return Ok(HandleOpsOut::Success),
