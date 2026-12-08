@@ -40,6 +40,13 @@ const DELEGATION_GAS_BUFFER: u64 = 50_000;
 /// Number of blocks to retain mined delegation records before pruning.
 const MINED_RETENTION_BLOCKS: u64 = 100;
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn delegation_gas_limit(n_auths: usize, gas_per_auth: u64) -> u64 {
     DELEGATION_BASE_GAS + n_auths as u64 * gas_per_auth + DELEGATION_GAS_BUFFER
 }
@@ -74,6 +81,14 @@ pub(crate) enum DelegationSenderAction {
     GetStatus {
         id: DelegationId,
         responder: oneshot::Sender<DelegationStatus>,
+    },
+    /// Internal: the mined record for a resubmitted delegation has no receipt on chain
+    /// (the transaction was reorged out), so discard it and send the delegation again.
+    RequeueOrphaned {
+        auth: Eip7702Auth,
+        valid_until: Option<u64>,
+        tx_hash: B256,
+        responder: oneshot::Sender<DelegationId>,
     },
 }
 
@@ -137,6 +152,7 @@ struct CompletionEvent {
 /// into a single type-4 transaction, reducing signer contention and cutting
 /// the per-delegation tx-overhead when the system is under load.
 pub(crate) struct DelegationSenderTask<E, F> {
+    action_tx: mpsc::Sender<DelegationSenderAction>,
     action_rx: mpsc::Receiver<DelegationSenderAction>,
     completion_tx: mpsc::Sender<CompletionEvent>,
     completion_rx: mpsc::Receiver<CompletionEvent>,
@@ -159,6 +175,41 @@ pub(crate) struct DelegationSenderTask<E, F> {
 }
 
 impl<E, F> DelegationSenderTask<E, F> {
+    /// Queue a delegation for sending and return its id.
+    ///
+    /// A delegation that is already queued or in flight is not queued again. Expired queue
+    /// entries are dropped first so a resubmission with a new deadline is not discarded.
+    fn enqueue(&mut self, auth: Eip7702Auth, valid_until: Option<u64>, now: u64) -> DelegationId {
+        self.drop_expired(now);
+        let id = DelegationId::from_auth(&auth);
+        if self.pending.contains(&id) {
+            return id;
+        }
+        self.pending.insert(id.clone());
+        self.queue.push_back((id.clone(), auth, valid_until));
+        id
+    }
+
+    /// Forget the mined record for `id` if it still points at `tx_hash`, then queue the
+    /// delegation again.
+    fn requeue_orphaned(
+        &mut self,
+        auth: Eip7702Auth,
+        valid_until: Option<u64>,
+        tx_hash: B256,
+        now: u64,
+    ) -> DelegationId {
+        let id = DelegationId::from_auth(&auth);
+        if self
+            .mined
+            .get(&id)
+            .is_some_and(|(hash, _)| *hash == tx_hash)
+        {
+            self.mined.remove(&id);
+        }
+        self.enqueue(auth, valid_until, now)
+    }
+
     /// Drop delegations whose `valid_until` deadline is strictly before `now`.
     ///
     /// Removed entries are also purged from `pending` so their status returns
@@ -195,6 +246,7 @@ where
         let (action_tx, action_rx) = mpsc::channel(1024);
         let (completion_tx, completion_rx) = mpsc::channel(1024);
         let task = Self {
+            action_tx: action_tx.clone(),
             action_rx,
             completion_tx,
             completion_rx,
@@ -218,11 +270,7 @@ where
     /// loop stops and the remaining entries stay in the queue for the next
     /// drain attempt (on the next block or the next `Send` action).
     fn try_drain_queue(&mut self) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.drop_expired(now);
+        self.drop_expired(now_secs());
 
         while !self.queue.is_empty() {
             let Some(signer) = self.signer_manager.lease_signer() else {
@@ -260,6 +308,38 @@ where
                 let _ = completion_tx.send(CompletionEvent { ids, result }).await;
             });
         }
+    }
+
+    /// Answer a resubmission of a delegation that has a mined record.
+    ///
+    /// The receipt is looked up off the actor loop. If the transaction is still on chain
+    /// the existing id is returned; if it was reorged out the delegation is sent again.
+    fn confirm_mined(
+        &self,
+        auth: Eip7702Auth,
+        valid_until: Option<u64>,
+        tx_hash: B256,
+        responder: oneshot::Sender<DelegationId>,
+    ) {
+        let provider = self.provider.clone();
+        let action_tx = self.action_tx.clone();
+        tokio::spawn(async move {
+            match provider.get_transaction_receipt(tx_hash).await {
+                Ok(None) => {
+                    let _ = action_tx
+                        .send(DelegationSenderAction::RequeueOrphaned {
+                            auth,
+                            valid_until,
+                            tx_hash,
+                            responder,
+                        })
+                        .await;
+                }
+                _ => {
+                    let _ = responder.send(DelegationId::from_auth(&auth));
+                }
+            }
+        });
     }
 
     /// Run the delegation sender task until shutdown.
@@ -304,9 +384,22 @@ where
                     match action {
                         DelegationSenderAction::Send { auth, valid_until, responder } => {
                             let id = DelegationId::from_auth(&auth);
-                            self.pending.insert(id.clone());
-                            let _ = responder.send(id.clone());
-                            self.queue.push_back((id, auth, valid_until));
+                            let mined_tx = self.mined.get(&id).map(|&(tx_hash, _)| tx_hash);
+                            match mined_tx {
+                                Some(tx_hash) => self.confirm_mined(
+                                    auth, valid_until, tx_hash, responder,
+                                ),
+                                None => {
+                                    let id = self.enqueue(auth, valid_until, now_secs());
+                                    let _ = responder.send(id);
+                                    self.try_drain_queue();
+                                }
+                            }
+                        }
+
+                        DelegationSenderAction::RequeueOrphaned { auth, valid_until, tx_hash, responder } => {
+                            let id = self.requeue_orphaned(auth, valid_until, tx_hash, now_secs());
+                            let _ = responder.send(id);
                             self.try_drain_queue();
                         }
 
@@ -519,6 +612,8 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_primitives::Address;
+    use rundler_provider::{MockEvmProvider, MockFeeEstimator};
+    use rundler_signer::{CachedAccountState, SignerLease};
     use rundler_types::authorization::Eip7702Auth;
 
     use super::*;
@@ -657,5 +752,227 @@ mod tests {
 
         assert_eq!(task.queue.len(), 1, "deadline == now should not expire");
         assert!(task.pending.contains(&id));
+    }
+
+    struct NoSignerManager;
+
+    #[async_trait::async_trait]
+    impl SignerManager for NoSignerManager {
+        fn addresses(&self) -> Vec<Address> {
+            vec![]
+        }
+        fn available(&self) -> usize {
+            0
+        }
+        async fn wait_for_available(&self, _num_required: usize) -> rundler_signer::Result<()> {
+            Ok(())
+        }
+        fn lease_signer(&self) -> Option<SignerLease> {
+            None
+        }
+        fn lease_signer_for(
+            &self,
+            _entry_point: rundler_types::EntryPointVersion,
+        ) -> Option<SignerLease> {
+            None
+        }
+        fn lease_signer_by_address(&self, _address: &Address) -> Option<SignerLease> {
+            None
+        }
+        fn return_lease(&self, _lease: SignerLease) {}
+        fn cached_account_state(&self, _address: Address) -> Option<CachedAccountState> {
+            None
+        }
+        fn set_account_state(
+            &self,
+            _address: Address,
+            _nonce: u64,
+            _balance: alloy_primitives::U256,
+        ) {
+        }
+        fn invalidate_account_state(&self, _address: Address) {}
+        fn update_balances(&self, _balances: Vec<(Address, alloy_primitives::U256)>) {}
+        fn fund_signers(&self) -> rundler_signer::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn new_task_with(
+        provider: MockEvmProvider,
+    ) -> DelegationSenderTask<Arc<MockEvmProvider>, Arc<MockFeeEstimator>> {
+        let (heads_tx, _) = broadcast::channel(16);
+        let (task, _handle) = DelegationSenderTask::new(
+            Arc::new(NoSignerManager),
+            Arc::new(provider),
+            Arc::new(MockFeeEstimator::new()),
+            Settings {
+                max_blocks_to_wait_for_mine: 3,
+                max_fee_bumps: 3,
+                fee_bump_percent: 10,
+                max_delegation_gas: 1_000_000,
+                gas_per_auth: 25_000,
+            },
+            heads_tx,
+        );
+        task
+    }
+
+    fn new_task() -> DelegationSenderTask<Arc<MockEvmProvider>, Arc<MockFeeEstimator>> {
+        new_task_with(MockEvmProvider::new())
+    }
+
+    fn receipt() -> rundler_provider::TransactionReceipt {
+        rundler_provider::WithOtherFields::new(alloy_rpc_types_eth::TransactionReceipt {
+            inner: rundler_provider::AnyReceiptEnvelope {
+                inner: rundler_provider::ReceiptWithBloom::default(),
+                r#type: 0,
+            },
+            transaction_hash: B256::ZERO,
+            transaction_index: None,
+            block_hash: None,
+            block_number: None,
+            gas_used: 0,
+            effective_gas_price: 0,
+            blob_gas_used: None,
+            blob_gas_price: None,
+            from: Address::ZERO,
+            to: None,
+            contract_address: None,
+        })
+    }
+
+    #[test]
+    fn duplicate_send_is_queued_once() {
+        let mut task = new_task();
+        let auth = make_auth(10);
+
+        let first = task.enqueue(auth.clone(), None, 0);
+        let second = task.enqueue(auth.clone(), Some(123), 0);
+
+        assert_eq!(first, second);
+        assert_eq!(first, DelegationId::from_auth(&auth));
+        assert_eq!(task.queue.len(), 1);
+        assert!(task.pending.contains(&first));
+    }
+
+    #[test]
+    fn in_flight_send_is_not_queued_again() {
+        let mut task = new_task();
+        let auth = make_auth(11);
+
+        let id = task.enqueue(auth.clone(), None, 0);
+        // Simulate the queue entry having been drained into an in-flight batch.
+        task.queue.clear();
+
+        assert_eq!(task.enqueue(auth, None, 0), id);
+        assert!(task.queue.is_empty());
+        assert!(task.pending.contains(&id));
+    }
+
+    #[test]
+    fn send_after_failed_attempt_is_queued_again() {
+        let mut task = new_task();
+        let auth = make_auth(13);
+
+        let id = task.enqueue(auth.clone(), None, 0);
+        task.queue.clear();
+        task.pending.remove(&id);
+
+        assert_eq!(task.enqueue(auth, None, 0), id);
+        assert_eq!(task.queue.len(), 1);
+    }
+
+    #[test]
+    fn resend_replaces_expired_queued_entry() {
+        let mut task = new_task();
+        let auth = make_auth(14);
+
+        let id = task.enqueue(auth.clone(), Some(100), 50);
+        // The old entry has expired but has not been swept yet.
+        assert_eq!(task.enqueue(auth, None, 200), id);
+
+        assert_eq!(task.queue.len(), 1);
+        assert_eq!(task.queue[0].2, None);
+        assert!(task.pending.contains(&id));
+    }
+
+    #[test]
+    fn resend_with_unexpired_entry_keeps_original() {
+        let mut task = new_task();
+        let auth = make_auth(15);
+
+        task.enqueue(auth.clone(), Some(100), 50);
+        task.enqueue(auth, None, 60);
+
+        assert_eq!(task.queue.len(), 1);
+        assert_eq!(task.queue[0].2, Some(100));
+    }
+
+    #[tokio::test]
+    async fn resend_of_mined_delegation_with_receipt_is_not_queued() {
+        let auth = make_auth(12);
+        let id = DelegationId::from_auth(&auth);
+        let tx_hash = B256::with_last_byte(9);
+
+        let mut provider = MockEvmProvider::new();
+        provider
+            .expect_get_transaction_receipt()
+            .withf(move |h| *h == tx_hash)
+            .returning(|_| Ok(Some(receipt())));
+        let mut task = new_task_with(provider);
+        task.mined.insert(id.clone(), (tx_hash, 5));
+
+        let (responder, rx) = oneshot::channel();
+        task.confirm_mined(auth, None, tx_hash, responder);
+
+        assert_eq!(rx.await.unwrap(), id);
+        assert!(task.action_rx.try_recv().is_err());
+        assert!(task.queue.is_empty());
+        assert!(task.mined.contains_key(&id));
+    }
+
+    #[tokio::test]
+    async fn resend_of_orphaned_mined_delegation_is_queued_again() {
+        let auth = make_auth(16);
+        let id = DelegationId::from_auth(&auth);
+        let tx_hash = B256::with_last_byte(9);
+
+        let mut provider = MockEvmProvider::new();
+        provider
+            .expect_get_transaction_receipt()
+            .returning(|_| Ok(None));
+        let mut task = new_task_with(provider);
+        task.mined.insert(id.clone(), (tx_hash, 5));
+
+        let (responder, _rx) = oneshot::channel();
+        task.confirm_mined(auth, None, tx_hash, responder);
+
+        let Some(DelegationSenderAction::RequeueOrphaned {
+            auth,
+            valid_until,
+            tx_hash: orphaned,
+            ..
+        }) = task.action_rx.recv().await
+        else {
+            panic!("expected a requeue action");
+        };
+        assert_eq!(task.requeue_orphaned(auth, valid_until, orphaned, 0), id);
+
+        assert!(!task.mined.contains_key(&id));
+        assert_eq!(task.queue.len(), 1);
+        assert!(task.pending.contains(&id));
+    }
+
+    #[test]
+    fn requeue_keeps_a_newer_mined_record() {
+        let mut task = new_task();
+        let auth = make_auth(17);
+        let id = DelegationId::from_auth(&auth);
+        let newer = B256::with_last_byte(2);
+        task.mined.insert(id.clone(), (newer, 5));
+
+        task.requeue_orphaned(auth, None, B256::with_last_byte(1), 0);
+
+        assert_eq!(task.mined.get(&id), Some(&(newer, 5)));
     }
 }
