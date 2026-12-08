@@ -24,9 +24,10 @@ use std::{
     io,
 };
 
+use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, TxHash, U256};
 use anyhow::{Context, bail};
-use rundler_provider::{EvmProvider, Providers};
+use rundler_provider::{BlockId, EvmProvider, Providers};
 use rundler_signer::{
     SigningScheme,
     mapping::{FundingGroup, entry_point_name},
@@ -177,12 +178,12 @@ pub(super) async fn defund_mapped_signers(
                 }
                 .render(out.json),
             )?;
-            wait_for_defund_tx(evm, tx_hash, signer_args).await?;
-            Ok::<_, anyhow::Error>(tx_hash)
+            let receipt = wait_for_defund_tx(evm, tx_hash, signer_args).await?;
+            Ok::<_, anyhow::Error>((tx_hash, receipt.block_number()))
         }
         .await;
         let event = match &result {
-            Ok(tx_hash) => TxEvent::Mined {
+            Ok((tx_hash, _)) => TxEvent::Mined {
                 address,
                 tx_hash: *tx_hash,
             },
@@ -192,22 +193,24 @@ pub(super) async fn defund_mapped_signers(
             },
         };
         out.write(&event.render(out.json))?;
-        Ok::<_, anyhow::Error>(result.is_ok())
+        // The block the transfer was mined in, if it was
+        Ok::<_, anyhow::Error>((address, result.ok().map(|(_, block)| block)))
     }))
-    .await;
+    .await
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let after = evm
-        .get_balances(to_send.iter().map(|r| r.key.address).collect())
-        .await
-        .context("should read balances after defunding")?;
+    let after = futures::future::join_all(
+        results
+            .iter()
+            .map(|(address, mined)| balance_after(evm, *address, mined.flatten())),
+    )
+    .await
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
     out.write(&render_balances_after(&after, ctx.json))?;
 
-    let mut failed = 0;
-    for result in results {
-        if !result? {
-            failed += 1;
-        }
-    }
+    let failed = results.iter().filter(|(_, mined)| mined.is_none()).count();
     if failed > 0 {
         bail!(
             "{failed} of {} defunding transactions failed",
@@ -631,17 +634,59 @@ impl TxEvent {
     }
 }
 
-fn render_balances_after(balances: &[(Address, U256)], json: bool) -> String {
+/// A key's balance after its transfer.
+#[derive(Debug, PartialEq, Eq)]
+struct BalanceAfter {
+    address: Address,
+    balance: U256,
+    /// The block the transfer was mined in; `None` for "latest"
+    block: Option<u64>,
+}
+
+/// Read the balance at the block the transfer was mined in. "latest" can be answered by a
+/// node behind the one that returned the receipt and show the balance from before the
+/// transfer. Falls back to "latest" if the transfer failed or the node doesn't have the block.
+async fn balance_after(
+    evm: &impl EvmProvider,
+    address: Address,
+    mined_in: Option<u64>,
+) -> anyhow::Result<BalanceAfter> {
+    if let Some(block) = mined_in
+        && let Ok(balance) = evm.get_balance(address, Some(BlockId::number(block))).await
+    {
+        return Ok(BalanceAfter {
+            address,
+            balance,
+            block: Some(block),
+        });
+    }
+    let balance = evm
+        .get_balance(address, None)
+        .await
+        .context("should read the balance after defunding")?;
+    Ok(BalanceAfter {
+        address,
+        balance,
+        block: None,
+    })
+}
+
+fn render_balances_after(balances: &[BalanceAfter], json: bool) -> String {
+    let block = |b: &BalanceAfter| b.block.map_or("latest".to_string(), |n| n.to_string());
     if json {
         return json_lines(
             balances
                 .iter()
-                .map(|(address, balance)| {
+                .map(|b| {
                     let mut record = object(json!({
                         "record": "balanceAfter",
-                        "address": address.to_string(),
+                        "address": b.address.to_string(),
                     }));
-                    insert_amount(&mut record, "balance", *balance);
+                    match b.block {
+                        Some(number) => record.insert("block".to_string(), json!(number)),
+                        None => record.insert("block".to_string(), json!("latest")),
+                    };
+                    insert_amount(&mut record, "balance", b.balance);
                     record
                 })
                 .collect(),
@@ -649,11 +694,11 @@ fn render_balances_after(balances: &[(Address, U256)], json: bool) -> String {
     }
     let rows = balances
         .iter()
-        .map(|(address, balance)| vec![address.to_string(), eth(*balance)])
+        .map(|b| vec![b.address.to_string(), eth(b.balance), block(b)])
         .collect::<Vec<_>>();
     format!(
         "\nBalances after\n{}",
-        table(&["ADDRESS", "BALANCE"], &rows)
+        table(&["ADDRESS", "BALANCE", "AT BLOCK"], &rows)
     )
 }
 
@@ -936,6 +981,35 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let event: Value = serde_json::from_str(event.trim()).unwrap();
         assert_eq!(event["record"], "defundTx");
         assert_eq!(event["status"], "error");
+    }
+
+    #[test]
+    fn balances_after_name_their_block() {
+        let balances = [
+            BalanceAfter {
+                address: Address::with_last_byte(1),
+                balance: ether("0.1"),
+                block: Some(52460161),
+            },
+            BalanceAfter {
+                address: Address::with_last_byte(2),
+                balance: ether("0.11"),
+                block: None,
+            },
+        ];
+        let records = render_balances_after(&balances, true)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records[0]["record"], "balanceAfter");
+        assert_eq!(records[0]["block"], 52460161);
+        assert_eq!(records[0]["balance"], "0.1");
+        assert_eq!(records[1]["block"], "latest");
+
+        let text = render_balances_after(&balances, false);
+        assert!(text.contains("AT BLOCK"), "{text}");
+        assert!(text.contains("52460161"), "{text}");
+        assert!(text.contains("latest"), "{text}");
     }
 
     #[test]
