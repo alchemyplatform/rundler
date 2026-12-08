@@ -23,17 +23,14 @@ use alloy_primitives::{Address, U256};
 use anyhow::{Context, bail};
 use futures::{StreamExt, stream};
 use rundler_provider::{EvmProvider, Providers};
-use rundler_signer::mapping::{FundingGroup, SignerCounts, SignerMapping, entry_point_name};
+use rundler_signer::mapping::{self, FundingGroup, SignerCounts, SignerMapping};
 use rundler_types::{EntryPointVersion, chain::ChainSpec};
 use serde_json::{Map, Value, json};
 
 use super::{
     AdminContext,
     list_signers::ListSignersArgs,
-    mapped::{
-        ENTRY_POINTS, FundingKey, MappedConfig, eth, funding_keys, insert_amount, mapped_keys,
-        object, table, write_output,
-    },
+    mapped::{self, ENTRY_POINTS, FundingKey, MappedConfig},
 };
 
 /// Nonce requests in flight at once.
@@ -49,7 +46,7 @@ pub(super) async fn list_mapped_signers(
         bail!("--count is not used with --signer.layout mapping; SIGNER_COUNTS sets the counts");
     }
     let config = MappedConfig::load(&args.signer_args, ctx).await?;
-    let funding = funding_keys(&config.funding_key_ids, chain_spec.id).await?;
+    let funding = mapped::funding_keys(&config.funding_key_ids, chain_spec.id).await?;
     let MappedConfig {
         mapping_path,
         mapping,
@@ -100,7 +97,7 @@ pub(super) async fn list_mapped_signers(
     } else {
         render_text(&report)
     };
-    write_output(&mut io::stdout().lock(), &output)
+    mapped::write_output(&mut io::stdout().lock(), &output)
 }
 
 /// Everything the report is computed from. Built by [`list_mapped_signers`] from the
@@ -223,7 +220,7 @@ fn top_up(balance: U256, (fund_below, fund_to): (U256, U256)) -> U256 {
 pub(super) fn build_report(input: &ReportInput<'_>, filter: &Filter) -> Report {
     let balance = |address: &Address| input.balances.get(address).copied().unwrap_or_default();
 
-    let all = mapped_keys(input.mapping, input.counts)
+    let all = mapped::mapped_keys(input.mapping, input.counts)
         .into_iter()
         .map(|key| {
             let balance = balance(&key.address);
@@ -317,7 +314,7 @@ pub(super) fn build_report(input: &ReportInput<'_>, filter: &Filter) -> Report {
 fn counts_string(counts: &[(EntryPointVersion, usize)]) -> String {
     counts
         .iter()
-        .map(|(ep, n)| format!("{}={n}", entry_point_name(*ep)))
+        .map(|(ep, n)| format!("{}={n}", mapping::entry_point_name(*ep)))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -343,8 +340,8 @@ pub(super) fn render_text(report: &Report) -> String {
             let _ = writeln!(
                 out,
                 "fund_below {}, fund_to {}. FILL is what a pod on that group sends at startup to top up its selected keys (gas not included).",
-                eth(fund_below),
-                eth(fund_to)
+                mapped::eth(fund_below),
+                mapped::eth(fund_to)
             );
         }
         None => {
@@ -367,16 +364,16 @@ pub(super) fn render_text(report: &Report) -> String {
                 f.group.to_string(),
                 f.kms_key_id.clone(),
                 f.address.to_string(),
-                eth(f.balance),
+                mapped::eth(f.balance),
             ];
             if let Some(fill) = f.fill {
-                row.push(eth(fill));
+                row.push(mapped::eth(fill));
                 row.push(if f.short() == Some(true) { "SHORT" } else { "" }.to_string());
             }
             row
         })
         .collect::<Vec<_>>();
-    let _ = write!(out, "\nFunding keys\n{}", table(&headers, &rows));
+    let _ = write!(out, "\nFunding keys\n{}", mapped::table(&headers, &rows));
 
     let mut headers = vec!["ENTRY POINT", "GROUP", "KEYS", "SELECTED", "NEVER USED"];
     if has_thresholds {
@@ -391,7 +388,7 @@ pub(super) fn render_text(report: &Report) -> String {
         .iter()
         .map(|s| {
             let mut row = vec![
-                entry_point_name(s.entry_point).to_string(),
+                mapping::entry_point_name(s.entry_point).to_string(),
                 s.group.to_string(),
                 s.keys.to_string(),
                 s.selected.to_string(),
@@ -400,14 +397,14 @@ pub(super) fn render_text(report: &Report) -> String {
             if let Some(below) = s.below {
                 row.push(below.to_string());
             }
-            row.push(eth(s.balance));
+            row.push(mapped::eth(s.balance));
             if let Some(fill) = s.fill {
-                row.push(eth(fill));
+                row.push(mapped::eth(fill));
             }
             row
         })
         .collect::<Vec<_>>();
-    let _ = write!(out, "\nSummary\n{}", table(&headers, &rows));
+    let _ = write!(out, "\nSummary\n{}", mapped::table(&headers, &rows));
 
     if !report.signers.is_empty() {
         let mut headers = vec![
@@ -428,22 +425,22 @@ pub(super) fn render_text(report: &Report) -> String {
             .iter()
             .map(|s| {
                 let mut row = vec![
-                    entry_point_name(s.entry_point).to_string(),
+                    mapping::entry_point_name(s.entry_point).to_string(),
                     s.group.to_string(),
                     s.position.to_string(),
                     yes_no(s.selected),
                     s.address.to_string(),
                     s.kms_key_id.clone(),
                     s.nonce.to_string(),
-                    eth(s.balance),
+                    mapped::eth(s.balance),
                 ];
                 if let Some(top_up) = s.top_up {
-                    row.push(eth(top_up));
+                    row.push(mapped::eth(top_up));
                 }
                 row
             })
             .collect::<Vec<_>>();
-        let _ = write!(out, "\nSigners\n{}", table(&headers, &rows));
+        let _ = write!(out, "\nSigners\n{}", mapped::table(&headers, &rows));
     }
 
     out
@@ -455,60 +452,60 @@ pub(super) fn render_json_lines(report: &Report) -> String {
     let config = &report.config;
     let mut records = Vec::new();
 
-    let mut record = object(json!({
+    let mut record = mapped::object(json!({
         "record": "config",
         "mappingPath": config.mapping_path,
         "keys": config.keys,
         "counts": config
             .counts
             .iter()
-            .map(|(ep, n)| (entry_point_name(*ep).to_string(), json!(n)))
+            .map(|(ep, n)| (mapping::entry_point_name(*ep).to_string(), json!(n)))
             .collect::<Map<_, _>>(),
     }));
     if let Some((fund_below, fund_to)) = config.thresholds {
-        insert_amount(&mut record, "fundBelow", fund_below);
-        insert_amount(&mut record, "fundTo", fund_to);
+        mapped::insert_amount(&mut record, "fundBelow", fund_below);
+        mapped::insert_amount(&mut record, "fundTo", fund_to);
     }
     records.push(record);
 
     for f in &report.funding {
-        let mut record = object(json!({
+        let mut record = mapped::object(json!({
             "record": "fundingKey",
             "group": f.group.to_string(),
             "kmsKeyId": f.kms_key_id,
             "address": f.address.to_string(),
         }));
-        insert_amount(&mut record, "balance", f.balance);
+        mapped::insert_amount(&mut record, "balance", f.balance);
         if let Some(fill) = f.fill {
-            insert_amount(&mut record, "fill", fill);
+            mapped::insert_amount(&mut record, "fill", fill);
             record.insert("short".to_string(), json!(f.balance < fill));
         }
         records.push(record);
     }
 
     for s in &report.summary {
-        let mut record = object(json!({
+        let mut record = mapped::object(json!({
             "record": "summary",
-            "entryPoint": entry_point_name(s.entry_point),
+            "entryPoint": mapping::entry_point_name(s.entry_point),
             "group": s.group.to_string(),
             "keys": s.keys,
             "selected": s.selected,
             "neverUsed": s.never_used,
         }));
-        insert_amount(&mut record, "balance", s.balance);
+        mapped::insert_amount(&mut record, "balance", s.balance);
         if let Some(below) = s.below {
             record.insert("below".to_string(), json!(below));
         }
         if let Some(fill) = s.fill {
-            insert_amount(&mut record, "fill", fill);
+            mapped::insert_amount(&mut record, "fill", fill);
         }
         records.push(record);
     }
 
     for s in &report.signers {
-        let mut record = object(json!({
+        let mut record = mapped::object(json!({
             "record": "signer",
-            "entryPoint": entry_point_name(s.entry_point),
+            "entryPoint": mapping::entry_point_name(s.entry_point),
             "group": s.group.to_string(),
             "position": s.position,
             "selected": s.selected,
@@ -516,9 +513,9 @@ pub(super) fn render_json_lines(report: &Report) -> String {
             "kmsKeyId": s.kms_key_id,
             "nonce": s.nonce,
         }));
-        insert_amount(&mut record, "balance", s.balance);
+        mapped::insert_amount(&mut record, "balance", s.balance);
         if let Some(top_up) = s.top_up {
-            insert_amount(&mut record, "topUp", top_up);
+            mapped::insert_amount(&mut record, "topUp", top_up);
         }
         records.push(record);
     }

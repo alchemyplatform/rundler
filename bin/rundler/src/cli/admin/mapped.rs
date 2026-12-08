@@ -20,17 +20,14 @@ use std::{
     io::{self, ErrorKind},
 };
 
-use alloy_primitives::{Address, U256, utils::format_ether};
+use alloy_primitives::{Address, U256, utils};
 use anyhow::{Context, bail};
-use rundler_signer::{
-    kms_key_addresses,
-    mapping::{FundingGroup, SignerCounts, SignerMapping},
-};
+use rundler_signer::mapping::{FundingGroup, SignerCounts, SignerMapping};
 use rundler_types::EntryPointVersion;
 use serde_json::{Map, Value};
 
 use super::AdminContext;
-use crate::cli::{json::get_json_config, signer::SignerArgs};
+use crate::cli::{json, signer::SignerArgs};
 
 /// Entry points in display order.
 pub(super) const ENTRY_POINTS: [EntryPointVersion; 4] = [
@@ -66,7 +63,7 @@ impl MappedConfig {
             .context("SIGNER_LAYOUT=mapping requires SIGNER_COUNTS")?;
         let funding_key_ids = signer_args.aws_kms_key_ids.clone();
 
-        let mapping = get_json_config::<SignerMapping>(&mapping_path)
+        let mapping = json::get_json_config::<SignerMapping>(&mapping_path)
             .await
             .with_context(|| format!("should load signer mapping from {mapping_path}"))?;
         mapping
@@ -134,7 +131,7 @@ pub(super) async fn funding_keys(
     funding_key_ids: &[String],
     chain_id: u64,
 ) -> anyhow::Result<Vec<FundingKey>> {
-    let addresses = kms_key_addresses(funding_key_ids.to_vec(), chain_id)
+    let addresses = rundler_signer::kms_key_addresses(funding_key_ids.to_vec(), chain_id)
         .await
         .context("should read the funding key addresses from KMS")?;
     Ok(FundingGroup::ALL
@@ -160,7 +157,7 @@ pub(super) fn write_output<W: io::Write>(out: &mut W, output: &str) -> anyhow::R
 
 /// Ether amount without trailing zeros, e.g. `0.1` or `0.0`.
 pub(super) fn eth(amount: U256) -> String {
-    let formatted = format_ether(amount);
+    let formatted = utils::format_ether(amount);
     match formatted.split_once('.') {
         Some((whole, fraction)) => {
             let fraction = fraction.trim_end_matches('0');

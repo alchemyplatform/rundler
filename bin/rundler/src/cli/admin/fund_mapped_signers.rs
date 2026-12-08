@@ -25,19 +25,17 @@ use anyhow::{Context, bail};
 use rundler_provider::{EvmProvider, Providers};
 use rundler_signer::{
     FundingSettings, SigningScheme,
-    mapping::{FundingGroup, entry_point_name},
+    mapping::{self, FundingGroup},
 };
 use rundler_task::TaskSpawnerExt;
 use rundler_types::{EntryPointVersion, chain::ChainSpec};
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::{
     AdminContext,
     fund_signers::FundSignersArgs,
-    mapped::{
-        FundingKey, MappedConfig, MappedKey, check_addresses, eth, funding_keys, insert_amount,
-        json_lines, mapped_keys, object, table, write_output,
-    },
+    mapped::{self, FundingKey, MappedConfig, MappedKey},
 };
 
 /// How long to wait for a group's funding transactions to be mined.
@@ -69,9 +67,9 @@ pub(super) async fn fund_mapped_signers(
     let funding_settings = args.signer_args.funding_settings()?;
 
     let config = MappedConfig::load(&args.signer_args, ctx).await?;
-    let keys = mapped_keys(&config.mapping, &config.counts);
+    let keys = mapped::mapped_keys(&config.mapping, &config.counts);
     let selected = select_to_fund(&keys, &args.groups, &args.entry_points)?;
-    let funding = funding_keys(&config.funding_key_ids, chain_spec.id)
+    let funding = mapped::funding_keys(&config.funding_key_ids, chain_spec.id)
         .await?
         .into_iter()
         .filter(|f| args.groups.contains(&f.group))
@@ -105,8 +103,8 @@ pub(super) async fn fund_mapped_signers(
             Err(anyhow::anyhow!(
                 "funding key {} has {}, needs {} for {} keys; top it up first. Nothing was sent for group {}",
                 group.funding_key.address,
-                eth(group.funding_balance),
-                eth(group.total),
+                mapped::eth(group.funding_balance),
+                mapped::eth(group.total),
                 group.keys,
                 group.funding_key.group
             ))
@@ -197,14 +195,14 @@ async fn fund_group<P: Providers + 'static>(
     )
     .await
     .context("should create the funding key and the KMS signers to fund")?;
-    check_addresses(to_fund, &signer_manager.addresses())?;
+    mapped::check_addresses(to_fund, &signer_manager.addresses())?;
 
     // Wakes the funder, which reads the balances itself and funds the keys below fund_below.
     // With auto_fund off the signer statuses never say "needs funding", so
     // `wait_for_available` would return at once; wait for the balances instead.
     signer_manager.fund_signers()?;
     let addresses = to_fund.iter().map(|k| k.address).collect::<Vec<_>>();
-    let deadline = tokio::time::Instant::now() + FUND_TIMEOUT;
+    let deadline = Instant::now() + FUND_TIMEOUT;
     loop {
         tokio::time::sleep(poll_interval).await;
         let balances = providers
@@ -216,7 +214,7 @@ async fn fund_group<P: Providers + 'static>(
         if below.is_empty() {
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             bail!(
                 "funding did not finish within {}s: {} keys are still below fund_below ({}). Check funding key {} and the funder log lines",
                 FUND_TIMEOUT.as_secs(),
@@ -246,7 +244,7 @@ struct Output;
 
 impl Output {
     fn write(&self, output: &str) -> anyhow::Result<()> {
-        write_output(&mut io::stdout().lock(), output)
+        mapped::write_output(&mut io::stdout().lock(), output)
     }
 }
 
@@ -381,8 +379,8 @@ impl FundPlan {
         let _ = writeln!(
             out,
             "Fund plan ({mode}). fund_below {}, fund_to {}",
-            eth(self.fund_below),
-            eth(self.fund_to)
+            mapped::eth(self.fund_below),
+            mapped::eth(self.fund_to)
         );
         for group in &self.groups {
             let funding_key = &group.funding_key;
@@ -392,7 +390,7 @@ impl FundPlan {
                 funding_key.group,
                 funding_key.address,
                 funding_key.kms_key_id,
-                eth(group.funding_balance)
+                mapped::eth(group.funding_balance)
             );
             let rows = self
                 .rows
@@ -400,20 +398,20 @@ impl FundPlan {
                 .filter(|r| r.key.group == funding_key.group)
                 .map(|r| {
                     vec![
-                        entry_point_name(r.key.entry_point).to_string(),
+                        mapping::entry_point_name(r.key.entry_point).to_string(),
                         r.key.position.to_string(),
                         r.key.address.to_string(),
                         r.key.kms_key_id.clone(),
-                        eth(r.balance),
+                        mapped::eth(r.balance),
                         if r.amount > U256::ZERO {
-                            eth(r.amount)
+                            mapped::eth(r.amount)
                         } else {
                             "nothing to fund".to_string()
                         },
                     ]
                 })
                 .collect::<Vec<_>>();
-            out.push_str(&table(
+            out.push_str(&mapped::table(
                 &[
                     "ENTRY POINT",
                     "POS",
@@ -434,16 +432,16 @@ impl FundPlan {
                 let _ = writeln!(
                     out,
                     "Total: {} for {} keys. Funding key {} is short by {}: top it up first.",
-                    eth(group.total),
+                    mapped::eth(group.total),
                     group.keys,
                     funding_key.group,
-                    eth(group.shortfall)
+                    mapped::eth(group.shortfall)
                 );
             } else {
                 let _ = writeln!(
                     out,
                     "Total: {} for {} keys, plus gas, from funding key {}.",
-                    eth(group.total),
+                    mapped::eth(group.total),
                     group.keys,
                     funding_key.group
                 );
@@ -455,45 +453,45 @@ impl FundPlan {
     pub(super) fn render_json_lines(&self, broadcast: bool) -> String {
         let mut records = Vec::new();
 
-        let mut record = object(json!({
+        let mut record = mapped::object(json!({
             "record": "fundConfig",
             "broadcast": broadcast,
             "groups": self.groups.iter().map(|g| g.funding_key.group.to_string()).collect::<Vec<_>>(),
             "selected": self.rows.len(),
         }));
-        insert_amount(&mut record, "fundBelow", self.fund_below);
-        insert_amount(&mut record, "fundTo", self.fund_to);
+        mapped::insert_amount(&mut record, "fundBelow", self.fund_below);
+        mapped::insert_amount(&mut record, "fundTo", self.fund_to);
         records.push(record);
 
         for g in &self.groups {
-            let mut record = object(json!({
+            let mut record = mapped::object(json!({
                 "record": "fundingKey",
                 "group": g.funding_key.group.to_string(),
                 "address": g.funding_key.address.to_string(),
                 "kmsKeyId": g.funding_key.kms_key_id,
                 "keys": g.keys,
             }));
-            insert_amount(&mut record, "balance", g.funding_balance);
-            insert_amount(&mut record, "total", g.total);
-            insert_amount(&mut record, "shortfall", g.shortfall);
+            mapped::insert_amount(&mut record, "balance", g.funding_balance);
+            mapped::insert_amount(&mut record, "total", g.total);
+            mapped::insert_amount(&mut record, "shortfall", g.shortfall);
             records.push(record);
         }
 
         for r in &self.rows {
-            let mut record = object(json!({
+            let mut record = mapped::object(json!({
                 "record": "fundPlan",
-                "entryPoint": entry_point_name(r.key.entry_point),
+                "entryPoint": mapping::entry_point_name(r.key.entry_point),
                 "group": r.key.group.to_string(),
                 "position": r.key.position,
                 "address": r.key.address.to_string(),
                 "kmsKeyId": r.key.kms_key_id,
             }));
-            insert_amount(&mut record, "balance", r.balance);
-            insert_amount(&mut record, "amount", r.amount);
+            mapped::insert_amount(&mut record, "balance", r.balance);
+            mapped::insert_amount(&mut record, "amount", r.amount);
             records.push(record);
         }
 
-        json_lines(records)
+        mapped::json_lines(records)
     }
 }
 
@@ -519,16 +517,16 @@ fn render_result(group: FundingGroup, result: &anyhow::Result<()>, json: bool) -
 /// Balances after funding, read at "latest".
 fn render_balances_after(balances: &[(Address, U256)], json: bool) -> String {
     if json {
-        return json_lines(
+        return mapped::json_lines(
             balances
                 .iter()
                 .map(|(address, balance)| {
-                    let mut record = object(json!({
+                    let mut record = mapped::object(json!({
                         "record": "balanceAfter",
                         "address": address.to_string(),
                         "block": "latest",
                     }));
-                    insert_amount(&mut record, "balance", *balance);
+                    mapped::insert_amount(&mut record, "balance", *balance);
                     record
                 })
                 .collect(),
@@ -536,11 +534,11 @@ fn render_balances_after(balances: &[(Address, U256)], json: bool) -> String {
     }
     let rows = balances
         .iter()
-        .map(|(address, balance)| vec![address.to_string(), eth(*balance)])
+        .map(|(address, balance)| vec![address.to_string(), mapped::eth(*balance)])
         .collect::<Vec<_>>();
     format!(
         "\nBalances after (latest)\n{}",
-        table(&["ADDRESS", "BALANCE"], &rows)
+        mapped::table(&["ADDRESS", "BALANCE"], &rows)
     )
 }
 
@@ -561,7 +559,7 @@ mod tests {
     fn keys() -> Vec<MappedKey> {
         let mapping = SignerMapping::from_json_str(GOLDEN_MAPPING).unwrap();
         let counts: SignerCounts = "v0.6=1,v0.7=1,v0.8=1,v0.9=1".parse().unwrap();
-        mapped_keys(&mapping, &counts)
+        mapped::mapped_keys(&mapping, &counts)
     }
 
     fn ether(s: &str) -> U256 {
@@ -600,7 +598,7 @@ mod tests {
     fn nothing_registered_is_an_error() {
         let mapping = SignerMapping::from_json_str(GOLDEN_MAPPING).unwrap();
         let counts: SignerCounts = "v0.6=1,v0.7=1,v0.8=1".parse().unwrap();
-        let keys = mapped_keys(&mapping, &counts);
+        let keys = mapped::mapped_keys(&mapping, &counts);
         let err =
             select_to_fund(&keys, &[FundingGroup::B], &[EntryPointVersion::V0_9]).unwrap_err();
         assert!(err.to_string().contains("no key a node registers"), "{err}");

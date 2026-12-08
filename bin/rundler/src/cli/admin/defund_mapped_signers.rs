@@ -26,7 +26,7 @@ use anyhow::{Context, bail};
 use rundler_provider::{BlockId, EvmProvider, Providers};
 use rundler_signer::{
     SigningScheme,
-    mapping::{FundingGroup, entry_point_name},
+    mapping::{self, FundingGroup},
 };
 use rundler_task::TaskSpawnerExt;
 use rundler_types::{EntryPointVersion, chain::ChainSpec};
@@ -34,13 +34,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AdminContext,
-    defund_signers::{
-        DefundAmount, DefundSignersArgs, prepare_defund_tx, send_defund_tx, wait_for_defund_tx,
-    },
-    mapped::{
-        FundingKey, MappedConfig, MappedKey, check_addresses, eth, funding_keys, insert_amount,
-        json_lines, mapped_keys, object, table, write_output,
-    },
+    defund_signers::{self, DefundAmount, DefundSignersArgs},
+    mapped::{self, FundingKey, MappedConfig, MappedKey},
 };
 
 pub(super) async fn defund_mapped_signers(
@@ -72,16 +67,16 @@ pub(super) async fn defund_mapped_signers(
     }
 
     let config = MappedConfig::load(&args.signer_args, ctx).await?;
-    let keys = mapped_keys(&config.mapping, &config.counts);
+    let keys = mapped::mapped_keys(&config.mapping, &config.counts);
     let selected = selection.select(&keys)?;
     if args.drain {
         check_drain(&selected)?;
     }
     let destination = match args.to {
         Some(address) => Destination::Address(address),
-        None => {
-            Destination::OwnFundingKey(funding_keys(&config.funding_key_ids, chain_spec.id).await?)
-        }
+        None => Destination::OwnFundingKey(
+            mapped::funding_keys(&config.funding_key_ids, chain_spec.id).await?,
+        ),
     };
 
     let evm = providers.evm();
@@ -97,7 +92,7 @@ pub(super) async fn defund_mapped_signers(
             // One estimate for the plan; each transaction recomputes its own at send time
             let key = selected[0];
             let max_balance = balances.values().copied().max().unwrap_or_default();
-            let fee_reserve = prepare_defund_tx(
+            let fee_reserve = defund_signers::prepare_defund_tx(
                 key.address,
                 chain_spec,
                 destination.for_group(key.group).0,
@@ -142,7 +137,7 @@ pub(super) async fn defund_mapped_signers(
     )
     .await
     .context("should create KMS signers for the selected keys")?;
-    check_addresses(
+    mapped::check_addresses(
         &to_send.iter().map(|r| &r.key).collect::<Vec<_>>(),
         &signer_manager.addresses(),
     )?;
@@ -159,7 +154,7 @@ pub(super) async fn defund_mapped_signers(
                 AmountRule::KeepFundTo(_) => DefundAmount::Exact(row.amount),
                 AmountRule::Drain { .. } => DefundAmount::Drain,
             };
-            let (tx_hash, amount) = send_defund_tx(
+            let (tx_hash, amount) = defund_signers::send_defund_tx(
                 &signer,
                 chain_spec,
                 row.to,
@@ -177,7 +172,7 @@ pub(super) async fn defund_mapped_signers(
                 }
                 .render(out.json),
             )?;
-            let receipt = wait_for_defund_tx(evm, tx_hash, signer_args).await?;
+            let receipt = defund_signers::wait_for_defund_tx(evm, tx_hash, signer_args).await?;
             let block = receipt.block_number();
             if block.is_none() {
                 eprintln!(
@@ -232,7 +227,7 @@ struct Output {
 
 impl Output {
     fn write(&self, output: &str) -> anyhow::Result<()> {
-        write_output(&mut io::stdout().lock(), output)
+        mapped::write_output(&mut io::stdout().lock(), output)
     }
 }
 
@@ -299,7 +294,7 @@ pub(super) fn check_drain(selected: &[&MappedKey]) -> anyhow::Result<()> {
         .map(|key| {
             format!(
                 "{}/{}/{} {}",
-                entry_point_name(key.entry_point),
+                mapping::entry_point_name(key.entry_point),
                 key.group,
                 key.position,
                 key.address
@@ -451,13 +446,17 @@ impl Plan {
         };
         match self.mode {
             AmountRule::KeepFundTo(fund_to) => {
-                let _ = writeln!(out, "Defund plan ({mode}). fund_to {}", eth(fund_to));
+                let _ = writeln!(
+                    out,
+                    "Defund plan ({mode}). fund_to {}",
+                    mapped::eth(fund_to)
+                );
             }
             AmountRule::Drain { fee_reserve } => {
                 let _ = writeln!(
                     out,
                     "Drain plan ({mode}). Fee reserve {} (estimated; each transaction recomputes it)",
-                    eth(fee_reserve)
+                    mapped::eth(fee_reserve)
                 );
             }
         }
@@ -466,13 +465,13 @@ impl Plan {
             .iter()
             .map(|r| {
                 vec![
-                    entry_point_name(r.key.entry_point).to_string(),
+                    mapping::entry_point_name(r.key.entry_point).to_string(),
                     r.key.group.to_string(),
                     r.key.position.to_string(),
                     r.key.address.to_string(),
                     r.key.kms_key_id.clone(),
-                    eth(r.balance),
-                    eth(r.amount),
+                    mapped::eth(r.balance),
+                    mapped::eth(r.amount),
                     if r.amount > U256::ZERO {
                         destination_label(r.to, r.to_funding_group)
                     } else {
@@ -481,7 +480,7 @@ impl Plan {
                 ]
             })
             .collect::<Vec<_>>();
-        out.push_str(&table(
+        out.push_str(&mapped::table(
             &[
                 "ENTRY POINT",
                 "GROUP",
@@ -508,7 +507,7 @@ impl Plan {
             let _ = writeln!(
                 out,
                 "Total: {} to {}, {} keys",
-                eth(total.amount),
+                mapped::eth(total.amount),
                 destination_label(total.to, total.to_funding_group),
                 total.keys
             );
@@ -519,7 +518,7 @@ impl Plan {
     pub(super) fn render_json_lines(&self, broadcast: bool) -> String {
         let mut records = Vec::new();
 
-        let mut record = object(json!({
+        let mut record = mapped::object(json!({
             "record": "defundConfig",
             "broadcast": broadcast,
             "selected": self.rows.len(),
@@ -527,26 +526,26 @@ impl Plan {
         match self.mode {
             AmountRule::KeepFundTo(fund_to) => {
                 record.insert("drain".to_string(), json!(false));
-                insert_amount(&mut record, "fundTo", fund_to);
+                mapped::insert_amount(&mut record, "fundTo", fund_to);
             }
             AmountRule::Drain { fee_reserve } => {
                 record.insert("drain".to_string(), json!(true));
-                insert_amount(&mut record, "feeReserve", fee_reserve);
+                mapped::insert_amount(&mut record, "feeReserve", fee_reserve);
             }
         }
         records.push(record);
 
         for r in &self.rows {
-            let mut record = object(json!({
+            let mut record = mapped::object(json!({
                 "record": "defundPlan",
-                "entryPoint": entry_point_name(r.key.entry_point),
+                "entryPoint": mapping::entry_point_name(r.key.entry_point),
                 "group": r.key.group.to_string(),
                 "position": r.key.position,
                 "address": r.key.address.to_string(),
                 "kmsKeyId": r.key.kms_key_id,
             }));
-            insert_amount(&mut record, "balance", r.balance);
-            insert_amount(&mut record, "amount", r.amount);
+            mapped::insert_amount(&mut record, "balance", r.balance);
+            mapped::insert_amount(&mut record, "amount", r.amount);
             if r.amount > U256::ZERO {
                 insert_destination(&mut record, r.to, r.to_funding_group);
             }
@@ -554,16 +553,16 @@ impl Plan {
         }
 
         for t in &self.totals {
-            let mut record = object(json!({
+            let mut record = mapped::object(json!({
                 "record": "defundTotal",
                 "keys": t.keys,
             }));
             insert_destination(&mut record, t.to, t.to_funding_group);
-            insert_amount(&mut record, "amount", t.amount);
+            mapped::insert_amount(&mut record, "amount", t.amount);
             records.push(record);
         }
 
-        json_lines(records)
+        mapped::json_lines(records)
     }
 }
 
@@ -601,11 +600,11 @@ impl TxEvent {
                     tx_hash,
                     amount,
                 } => {
-                    let mut record = object(json!({
+                    let mut record = mapped::object(json!({
                         "record": "defundTx", "address": address.to_string(),
                         "txHash": tx_hash.to_string(), "status": "sent",
                     }));
-                    insert_amount(&mut record, "amount", *amount);
+                    mapped::insert_amount(&mut record, "amount", *amount);
                     Value::Object(record)
                 }
                 TxEvent::Mined { address, tx_hash } => json!({
@@ -624,7 +623,7 @@ impl TxEvent {
                     address,
                     tx_hash,
                     amount,
-                } => format!("sent {tx_hash} from {address}: {}\n", eth(*amount)),
+                } => format!("sent {tx_hash} from {address}: {}\n", mapped::eth(*amount)),
                 TxEvent::Mined { address, tx_hash } => format!("mined {tx_hash} from {address}\n"),
                 TxEvent::Failed { address, error } => format!("error from {address}: {error}\n"),
             }
@@ -691,11 +690,11 @@ async fn balance_after(
 fn render_balances_after(balances: &[BalanceAfter], json: bool) -> String {
     let block = |b: &BalanceAfter| b.block.map_or("latest".to_string(), |n| n.to_string());
     if json {
-        return json_lines(
+        return mapped::json_lines(
             balances
                 .iter()
                 .map(|b| {
-                    let mut record = object(json!({
+                    let mut record = mapped::object(json!({
                         "record": "balanceAfter",
                         "address": b.address.to_string(),
                     }));
@@ -703,7 +702,7 @@ fn render_balances_after(balances: &[BalanceAfter], json: bool) -> String {
                         Some(number) => record.insert("block".to_string(), json!(number)),
                         None => record.insert("block".to_string(), json!("latest")),
                     };
-                    insert_amount(&mut record, "balance", b.balance);
+                    mapped::insert_amount(&mut record, "balance", b.balance);
                     record
                 })
                 .collect(),
@@ -711,11 +710,11 @@ fn render_balances_after(balances: &[BalanceAfter], json: bool) -> String {
     }
     let rows = balances
         .iter()
-        .map(|b| vec![b.address.to_string(), eth(b.balance), block(b)])
+        .map(|b| vec![b.address.to_string(), mapped::eth(b.balance), block(b)])
         .collect::<Vec<_>>();
     format!(
         "\nBalances after\n{}",
-        table(&["ADDRESS", "BALANCE", "AT BLOCK"], &rows)
+        mapped::table(&["ADDRESS", "BALANCE", "AT BLOCK"], &rows)
     )
 }
 
@@ -734,7 +733,7 @@ mod tests {
     fn keys() -> Vec<MappedKey> {
         let mapping = SignerMapping::from_json_str(GOLDEN_MAPPING).unwrap();
         let counts: SignerCounts = "v0.6=1,v0.7=1,v0.8=1,v0.9=1".parse().unwrap();
-        mapped_keys(&mapping, &counts)
+        mapped::mapped_keys(&mapping, &counts)
     }
 
     fn ether(s: &str) -> U256 {
@@ -1009,10 +1008,10 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let keys = keys();
         let rows = keys[..2].iter().collect::<Vec<_>>();
 
-        check_addresses(&rows, &[keys[1].address, keys[0].address]).unwrap();
+        mapped::check_addresses(&rows, &[keys[1].address, keys[0].address]).unwrap();
 
         let wrong = Address::with_last_byte(0x99);
-        let err = check_addresses(&rows, &[keys[0].address, wrong]).unwrap_err();
+        let err = mapped::check_addresses(&rows, &[keys[0].address, wrong]).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains(&keys[1].address.to_string()), "{msg}");
         assert!(msg.contains(&wrong.to_string()), "{msg}");
