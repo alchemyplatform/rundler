@@ -996,7 +996,13 @@ where
         let mut removed = Vec::new();
 
         while self.pool_size > self.config.max_size_of_pool_bytes {
-            let Some(worst) = self.ineligible.pop_last().or_else(|| self.best.pop_last()) else {
+            let worst = if let Some(worst) = self.ineligible.pop_last() {
+                self.metrics.num_ops_evicted_ineligible.increment(1);
+                worst
+            } else if let Some(worst) = self.best.pop_last() {
+                self.metrics.num_ops_evicted_eligible.increment(1);
+                worst
+            } else {
                 warn!(
                     "Pool is over its size limit with no operations left to evict ({} tracked)",
                     self.by_hash.len()
@@ -1400,6 +1406,14 @@ struct PoolMetrics {
     num_reservoir_ops: Gauge,
     #[metric(describe = "the number of ops added")]
     num_ops_added: Counter,
+    #[metric(
+        describe = "the number of ineligible ops evicted because the pool was over its size limit."
+    )]
+    num_ops_evicted_ineligible: Counter,
+    #[metric(
+        describe = "the number of eligible ops evicted because the pool was over its size limit."
+    )]
+    num_ops_evicted_eligible: Counter,
     #[metric(describe = "the number of suspect ops currently in the pool, recomputed each block.")]
     num_suspect_ops: Gauge,
     #[metric(describe = "the number of ops marked suspect by an ambiguous multi-op failure.")]
