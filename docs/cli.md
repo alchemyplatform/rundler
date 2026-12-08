@@ -368,7 +368,7 @@ The mapping file is a JSON array with one entry per signer key:
 - Addresses and KMS key ids must be unique, and for each entry point the three groups must have the same number of keys.
 - Rundler locks one funding key, and for each entry point registers the first `N` keys of that entry point and group in file order, where `N` comes from `--signer.counts`. It refuses to start if a key's KMS address differs from the address in the file.
 - Only append new entries to the file. Reordering or changing existing entries moves keys between entry points or groups.
-- The `admin fund-signers` command doesn't support the mapping layout yet and refuses to run with `--signer.layout mapping`. `admin list-signers` and `admin defund-signers` support it, see below.
+- `admin list-signers`, `admin defund-signers` and `admin fund-signers` support the mapping layout, see below.
 
 When funding is enabled, Rundler will run a background process that will fund keys whose balance has fallen below `fund_below` with a transaction from the funding key that increases their balance to `fund_to`.
 
@@ -415,6 +415,26 @@ $ ./rundler admin defund-signers --signer.layout mapping --signer.mapping_path s
 
 # Empty the v0.7 keys above the count of 4
 $ ./rundler admin defund-signers --signer.layout mapping ... --entry-point v0.7 --unused --drain
+```
+
+#### Funding mapped signers
+
+`rundler admin fund-signers` with `--signer.layout mapping` tops up the keys a node holding the given funding groups registers, each group from its own funding key. Use it to fill a group before a rollout lands on it, so the new node doesn't have to fill every key within its startup wait. It reads the same mapping settings as `list-signers` and checks them the same way.
+
+- **Selection:** `--group` is required (e.g. `b` or `b,c`). Only keys at a position below `--signer.counts` for their entry point are funded, the keys a node on that group registers. `--entry-point` narrows the selection. `--count` is not used.
+- **Amount:** the funder's rule. A key below `--signer.fund_below` (and `fund_to`) is topped up to `--signer.fund_to`; other keys are left as they are.
+- **Funding key:** group a, b or c is funded from the 1st, 2nd or 3rd key in `--signer.aws_kms_key_ids`. The plan shows its balance, the total to fund and any shortfall. `--broadcast` refuses a group whose funding key has less than the total (gas not included) and sends nothing for it.
+- **Dry run by default.** `--broadcast` funds each group with the same funder a node runs (one Multicall3 transaction per batch) and waits up to 5 minutes for the keys to be funded, then prints the new balances read at "latest". Before funding, every KMS key must resolve to the address in the mapping, or nothing is sent. The funding transaction hash is in the funder's log line (`rundler_signer::funding` at `info`).
+- It takes no lock and doesn't need Redis. A node holding the group funds the same keys itself; if both send from the funding key at the same time, one transaction is rejected on the nonce, and running the command again fixes it.
+- Signing needs `kms:Sign` on the funding keys. The dry run only needs `kms:GetPublicKey`.
+- With `--log.json` the output is one JSON object per line, tagged with `record` (`fundConfig`, `fundingKey`, `fundPlan`, `fundResult`, `balanceAfter`).
+
+With the legacy layout, `--group` and `--entry-point` are rejected and the command is unchanged.
+
+```sh
+$ ./rundler admin fund-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_below 0.05 --signer.fund_to 0.1 --group b
 ```
 
 ## Example Usage

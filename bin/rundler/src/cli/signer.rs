@@ -372,7 +372,7 @@ impl SignerArgs {
         })
     }
 
-    fn funding_settings(&self) -> anyhow::Result<FundingSettings> {
+    pub(crate) fn funding_settings(&self) -> anyhow::Result<FundingSettings> {
         Ok(FundingSettings {
             fund_below_balance: self.fund_below.context("Fund below balance not set")?,
             fund_to_balance: self.fund_to.context("Fund to balance not set")?,

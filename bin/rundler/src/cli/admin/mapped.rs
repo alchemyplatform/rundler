@@ -15,12 +15,13 @@
 //! checking the mapping config, each key's position, the funding keys, and output helpers.
 
 use std::{
+    collections::HashSet,
     fmt::Write,
     io::{self, ErrorKind},
 };
 
 use alloy_primitives::{Address, U256, utils::format_ether};
-use anyhow::Context;
+use anyhow::{Context, bail};
 use rundler_signer::{
     kms_key_addresses,
     mapping::{FundingGroup, SignerCounts, SignerMapping},
@@ -201,6 +202,42 @@ pub(super) fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
 pub(super) fn insert_amount(object: &mut Map<String, Value>, name: &str, amount: U256) {
     object.insert(name.to_string(), Value::String(eth(amount)));
     object.insert(format!("{name}Wei"), Value::String(amount.to_string()));
+}
+
+/// One JSON object per line.
+pub(super) fn json_lines(records: Vec<Map<String, Value>>) -> String {
+    records
+        .into_iter()
+        .map(|record| format!("{}\n", Value::Object(record)))
+        .collect()
+}
+
+/// Every key to be signed for or funded must resolve, through KMS, to the address in the
+/// mapping. Otherwise the mapping is wrong for this key and nothing is sent.
+pub(super) fn check_addresses(
+    keys: &[&MappedKey],
+    kms_addresses: &[Address],
+) -> anyhow::Result<()> {
+    let kms = kms_addresses.iter().copied().collect::<HashSet<_>>();
+    let mapped = keys.iter().map(|k| k.address).collect::<HashSet<_>>();
+    let missing = keys
+        .iter()
+        .filter(|k| !kms.contains(&k.address))
+        .map(|k| format!("{} ({})", k.address, k.kms_key_id))
+        .collect::<Vec<_>>();
+    let unexpected = kms_addresses
+        .iter()
+        .filter(|a| !mapped.contains(*a))
+        .map(Address::to_string)
+        .collect::<Vec<_>>();
+    if !missing.is_empty() || !unexpected.is_empty() {
+        bail!(
+            "KMS keys don't match the signer mapping, nothing was sent. Mapped addresses without a matching KMS key: [{}]. KMS addresses not in the mapping: [{}]",
+            missing.join(", "),
+            unexpected.join(", ")
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn object(value: Value) -> Map<String, Value> {

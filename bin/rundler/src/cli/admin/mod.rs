@@ -11,16 +11,16 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use anyhow::bail;
 use clap::{Parser, Subcommand};
 use rundler_provider::Providers;
 use rundler_task::TaskSpawnerExt;
 use rundler_types::{EntryPointVersion, chain::ChainSpec};
 
-use crate::cli::signer::{SignerArgs, SignerLayout};
+use crate::cli::signer::SignerLayout;
 
 mod defund_mapped_signers;
 mod defund_signers;
+mod fund_mapped_signers;
 mod fund_signers;
 mod list_mapped_signers;
 mod list_signers;
@@ -54,17 +54,6 @@ pub(crate) struct AdminContext {
     pub(crate) json: bool,
 }
 
-/// `fund-signers` only builds the legacy signing scheme. Under the mapping layout it would
-/// act on the legacy key chunks instead of the mapped keys, so it refuses to run.
-fn ensure_legacy_layout(command: &str, signer_args: &SignerArgs) -> anyhow::Result<()> {
-    if signer_args.layout == SignerLayout::Mapping {
-        bail!(
-            "{command} does not support SIGNER_LAYOUT=mapping yet; it only knows the legacy signer layout"
-        );
-    }
-    Ok(())
-}
-
 pub async fn run(
     args: AdminCliArgs,
     ctx: AdminContext,
@@ -82,10 +71,21 @@ pub async fn run(
                 list_signers::list_signers(args, chain_spec, providers, task_spawner).await?;
             }
         },
-        Command::FundSigners(args) => {
-            ensure_legacy_layout("fund-signers", &args.signer_args)?;
-            fund_signers::fund_signers(args, chain_spec, providers, task_spawner).await?;
-        }
+        Command::FundSigners(args) => match args.signer_args.layout {
+            SignerLayout::Mapping => {
+                fund_mapped_signers::fund_mapped_signers(
+                    args,
+                    &ctx,
+                    &chain_spec,
+                    providers,
+                    task_spawner,
+                )
+                .await?;
+            }
+            SignerLayout::Legacy => {
+                fund_signers::fund_signers(args, chain_spec, providers, task_spawner).await?;
+            }
+        },
         Command::DefundSigners(args) => match args.signer_args.layout {
             SignerLayout::Mapping => {
                 defund_mapped_signers::defund_mapped_signers(
@@ -118,32 +118,34 @@ mod tests {
         AdminCliArgs::parse_from(std::iter::once("admin").chain(args.iter().copied())).command
     }
 
-    /// The layout guard each command applies before doing anything.
-    fn check_layout(command: &Command) -> anyhow::Result<()> {
-        match command {
-            // list-signers and defund-signers support both layouts
-            Command::ListSigners(_) | Command::DefundSigners(_) => Ok(()),
-            Command::FundSigners(args) => ensure_legacy_layout("fund-signers", &args.signer_args),
-        }
-    }
-
     #[test]
-    fn fund_refuses_mapping_layout() {
-        let err =
-            check_layout(&command(&["fund-signers", "--signer.layout", "mapping"])).unwrap_err();
-        assert!(err.to_string().contains("SIGNER_LAYOUT=mapping"), "{err}");
-    }
-
-    #[test]
-    fn defund_allows_mapping_layout() {
-        check_layout(&command(&[
-            "defund-signers",
+    fn fund_parses_mapping_groups() {
+        let Command::FundSigners(args) = command(&[
+            "fund-signers",
             "--signer.layout",
             "mapping",
             "--group",
-            "a",
-        ]))
-        .unwrap();
+            "b,c",
+            "--entry-point",
+            "v0.7",
+            "--broadcast",
+        ]) else {
+            panic!("expected fund-signers");
+        };
+        assert_eq!(args.signer_args.layout, SignerLayout::Mapping);
+        assert_eq!(args.groups, vec![FundingGroup::B, FundingGroup::C]);
+        assert_eq!(args.entry_points, vec![EntryPointVersion::V0_7]);
+        assert!(args.broadcast);
+        assert_eq!(args.mapping_only_flags(), vec!["--group", "--entry-point"]);
+    }
+
+    #[test]
+    fn fund_legacy_has_no_mapping_flags() {
+        let Command::FundSigners(args) = command(&["fund-signers", "--count", "2"]) else {
+            panic!("expected fund-signers");
+        };
+        assert_eq!(args.count, Some(2));
+        assert!(args.mapping_only_flags().is_empty());
     }
 
     #[test]
@@ -184,17 +186,6 @@ mod tests {
         };
         assert_eq!(args.to, Some(DEFUND_TO.parse().unwrap()));
         assert!(args.mapping_only_flags().is_empty());
-    }
-
-    #[test]
-    fn signer_commands_allow_legacy_layout() {
-        for args in [
-            vec!["list-signers"],
-            vec!["fund-signers", "--signer.layout", "legacy"],
-            vec!["defund-signers", "--to", DEFUND_TO],
-        ] {
-            check_layout(&command(&args)).unwrap();
-        }
     }
 
     #[test]

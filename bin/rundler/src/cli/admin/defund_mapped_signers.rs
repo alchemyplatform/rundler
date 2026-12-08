@@ -18,12 +18,7 @@
 //! default to each key's own group funding key. A dry run unless `--broadcast`. Signing uses
 //! plain KMS signers for the selected keys only: no lock, no funder.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Write,
-    io,
-    time::Duration,
-};
+use std::{collections::HashMap, fmt::Write, io, time::Duration};
 
 use alloy_network::ReceiptResponse;
 use alloy_primitives::{Address, TxHash, U256};
@@ -43,8 +38,8 @@ use super::{
         DefundAmount, DefundSignersArgs, prepare_defund_tx, send_defund_tx, wait_for_defund_tx,
     },
     mapped::{
-        FundingKey, MappedConfig, MappedKey, eth, funding_keys, insert_amount, mapped_keys, object,
-        table, write_output,
+        FundingKey, MappedConfig, MappedKey, check_addresses, eth, funding_keys, insert_amount,
+        json_lines, mapped_keys, object, table, write_output,
     },
 };
 
@@ -147,7 +142,10 @@ pub(super) async fn defund_mapped_signers(
     )
     .await
     .context("should create KMS signers for the selected keys")?;
-    check_addresses(&to_send, &signer_manager.addresses())?;
+    check_addresses(
+        &to_send.iter().map(|r| &r.key).collect::<Vec<_>>(),
+        &signer_manager.addresses(),
+    )?;
 
     let da_gas_oracle = providers.da_gas_oracle();
     let signer_args = &args.signer_args;
@@ -576,13 +574,6 @@ fn insert_destination(record: &mut Map<String, Value>, to: Address, group: Optio
     }
 }
 
-fn json_lines(records: Vec<Map<String, Value>>) -> String {
-    records
-        .into_iter()
-        .map(|record| format!("{}\n", Value::Object(record)))
-        .collect()
-}
-
 /// Progress of one defunding transaction.
 #[derive(Debug)]
 enum TxEvent {
@@ -726,31 +717,6 @@ fn render_balances_after(balances: &[BalanceAfter], json: bool) -> String {
         "\nBalances after\n{}",
         table(&["ADDRESS", "BALANCE", "AT BLOCK"], &rows)
     )
-}
-
-/// Every key to be signed for must resolve, through KMS, to the address in the mapping.
-/// Otherwise the mapping is wrong for this key and nothing is sent.
-pub(super) fn check_addresses(rows: &[&PlanRow], kms_addresses: &[Address]) -> anyhow::Result<()> {
-    let kms = kms_addresses.iter().copied().collect::<HashSet<_>>();
-    let mapped = rows.iter().map(|r| r.key.address).collect::<HashSet<_>>();
-    let missing = rows
-        .iter()
-        .filter(|r| !kms.contains(&r.key.address))
-        .map(|r| format!("{} ({})", r.key.address, r.key.kms_key_id))
-        .collect::<Vec<_>>();
-    let unexpected = kms_addresses
-        .iter()
-        .filter(|a| !mapped.contains(*a))
-        .map(Address::to_string)
-        .collect::<Vec<_>>();
-    if !missing.is_empty() || !unexpected.is_empty() {
-        bail!(
-            "KMS keys don't match the signer mapping, nothing was sent. Mapped addresses without a matching KMS key: [{}]. KMS addresses not in the mapping: [{}]",
-            missing.join(", "),
-            unexpected.join(", ")
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1041,17 +1007,7 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
     #[test]
     fn address_check_needs_an_exact_match() {
         let keys = keys();
-        let rows = keys[..2]
-            .iter()
-            .map(|key| PlanRow {
-                key: key.clone(),
-                balance: ether("1"),
-                amount: ether("0.9"),
-                to: Address::ZERO,
-                to_funding_group: None,
-            })
-            .collect::<Vec<_>>();
-        let rows = rows.iter().collect::<Vec<_>>();
+        let rows = keys[..2].iter().collect::<Vec<_>>();
 
         check_addresses(&rows, &[keys[1].address, keys[0].address]).unwrap();
 
