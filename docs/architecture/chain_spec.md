@@ -78,9 +78,10 @@ On chains with an activation configured, pool maintenance rechecks every operati
 preVerificationGas against the triggering block's schedule, and the builder checks it again
 when building a bundle. Operations that don't cover it become ineligible for bundling, for
 example ones admitted after the activation when a reorg moves the chain back before it. They stay
-in the pool until they expire or are replaced, and become eligible again once they cover the
-schedule. Signed gas limits are never changed, so a client must re-estimate and re-sign to get
-such an operation bundled.
+in the pool until they expire, are replaced, or are evicted: when the pool is over its size limit,
+ineligible operations are evicted before eligible ones, lowest priority first. Otherwise they
+become eligible again once they cover the schedule. Signed gas limits are never changed, so a
+client must re-estimate and re-sign to get such an operation bundled.
 
 ### Hardcoded Chan Specs
 
