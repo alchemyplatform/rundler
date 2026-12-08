@@ -58,6 +58,16 @@ pub(super) struct DefundSignersArgs {
     /// Mapping layout only: defund only keys of these funding groups, e.g. `a,b`
     #[arg(long = "group", value_delimiter = ',')]
     pub(super) groups: Vec<FundingGroup>,
+
+    /// Mapping layout only: defund only keys no pod registers, at a position at or above
+    /// `SIGNER_COUNTS` for their entry point
+    #[arg(long = "unused")]
+    pub(super) unused: bool,
+
+    /// Mapping layout only: send the whole balance minus the transaction fee instead of keeping
+    /// `fund_to`. Only for keys no pod registers
+    #[arg(long = "drain")]
+    pub(super) drain: bool,
 }
 
 impl DefundSignersArgs {
@@ -72,6 +82,12 @@ impl DefundSignersArgs {
         }
         if !self.groups.is_empty() {
             flags.push("--group");
+        }
+        if self.unused {
+            flags.push("--unused");
+        }
+        if self.drain {
+            flags.push("--drain");
         }
         flags
     }
@@ -194,11 +210,11 @@ async fn defund_signer(
     da_gas_oracle: impl DAGasOracle,
     signer_args: &SignerArgs,
 ) -> anyhow::Result<()> {
-    let tx_hash = send_defund_tx(
+    let (tx_hash, _) = send_defund_tx(
         &signer,
         &chain_spec,
         to,
-        amount,
+        DefundAmount::Exact(amount),
         &provider,
         &da_gas_oracle,
         signer_args,
@@ -213,41 +229,64 @@ async fn defund_signer(
     Ok(())
 }
 
-/// Sign and send one transfer of `amount` from `signer` to `to`.
-pub(super) async fn send_defund_tx(
-    signer: &SignerLease,
+/// How much a defunding transaction moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DefundAmount {
+    /// A fixed amount
+    Exact(U256),
+    /// The key's balance at send time minus the most the transaction can cost
+    Drain,
+}
+
+/// A defunding transaction without its value, and the most it can cost the sender.
+pub(super) struct DefundTx {
+    tx: TransactionRequest,
+    /// `gas_limit * max_fee_per_gas`, plus on OP-stack chains a reserve for the L1 data fee
+    pub(super) max_cost: U256,
+}
+
+/// Build a transfer from `from` to `to` with fees and gas limit set. `value` only sizes the
+/// transaction for the DA fee estimate; the caller sets the value it sends. The OP-stack L1
+/// fee is only estimated for `max_cost` when `reserve_l1_fee` is set.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_defund_tx(
+    from: Address,
     chain_spec: &ChainSpec,
     to: Address,
-    amount: U256,
+    value: U256,
+    reserve_l1_fee: bool,
     provider: &impl EvmProvider,
     da_gas_oracle: &impl DAGasOracle,
     signer_args: &SignerArgs,
-) -> anyhow::Result<TxHash> {
+) -> anyhow::Result<DefundTx> {
     let (nonce, max_fee_per_gas, priority_fee) = utils::get_nonce_and_fees(
         &provider,
-        signer.address(),
+        from,
         signer_args.funding_txn_base_fee_multiplier,
         signer_args.funding_txn_priority_fee_multiplier,
     )
     .await?;
 
     let tx = TransactionRequest::default()
-        .with_value(amount)
+        .with_value(value)
         .with_chain_id(chain_spec.id)
         .with_nonce(nonce)
-        .with_from(signer.address())
+        .with_from(from)
         .with_to(to)
         .with_max_fee_per_gas(max_fee_per_gas)
         .with_max_priority_fee_per_gas(priority_fee);
 
-    // handle networks that have da gas in gas limit i.e Arbitrum
     let mut gas_limit: u64 = 50_000;
-    if chain_spec.include_da_gas_in_gas_limit {
-        let Ok(TypedTransaction::Eip1559(tx)) = tx.clone().build_typed_tx() else {
+    // Fee the sender pays outside the gas limit: the L1 data fee on OP-stack chains
+    let mut l1_fee_reserve = U256::ZERO;
+    if chain_spec.include_da_gas_in_gas_limit
+        || (reserve_l1_fee && chain_spec.da_pre_verification_gas)
+    {
+        let Ok(TypedTransaction::Eip1559(typed)) = tx.clone().build_typed_tx() else {
             bail!("failed to build EIP-1559 typed txn")
         };
         let mut data = vec![];
-        TxEnvelope::from(tx.into_signed(Signature::test_signature())).encode_2718(&mut data);
+        TxEnvelope::from(typed.into_signed(Signature::test_signature())).encode_2718(&mut data);
         let extra_data_len = data.len() / 4; // overestimate
 
         let block = provider
@@ -269,14 +308,76 @@ pub(super) async fn send_defund_tx(
             .try_into()
             .context("da gas overflow u64")?;
 
-        gas_limit += da_gas;
+        if chain_spec.include_da_gas_in_gas_limit {
+            // Arbitrum: DA is paid through the gas limit
+            gas_limit += da_gas;
+        } else {
+            // OP stack: the oracle returns the L1 fee divided by the gas price. Twice that
+            // covers an L1 fee rise before inclusion; what isn't charged stays in the key.
+            l1_fee_reserve = U256::from(da_gas) * U256::from(max_fee_per_gas) * U256::from(2);
+        }
     }
-    let tx = tx.gas_limit(gas_limit);
+
+    Ok(DefundTx {
+        tx: tx.gas_limit(gas_limit),
+        max_cost: U256::from(gas_limit) * U256::from(max_fee_per_gas) + l1_fee_reserve,
+    })
+}
+
+/// Sign and send one transfer from `signer` to `to`. Returns the hash and the value sent.
+pub(super) async fn send_defund_tx(
+    signer: &SignerLease,
+    chain_spec: &ChainSpec,
+    to: Address,
+    amount: DefundAmount,
+    provider: &impl EvmProvider,
+    da_gas_oracle: &impl DAGasOracle,
+    signer_args: &SignerArgs,
+) -> anyhow::Result<(TxHash, U256)> {
+    let from = signer.address();
+    let (size_value, balance) = match amount {
+        DefundAmount::Exact(amount) => (amount, None),
+        DefundAmount::Drain => {
+            let balance = provider
+                .get_balance(from, None)
+                .await
+                .context("should read the key's balance")?;
+            (balance, Some(balance))
+        }
+    };
+    let DefundTx { tx, max_cost } = prepare_defund_tx(
+        from,
+        chain_spec,
+        to,
+        size_value,
+        balance.is_some(),
+        provider,
+        da_gas_oracle,
+        signer_args,
+    )
+    .await?;
+    let value = match balance {
+        None => size_value,
+        Some(balance) => drain_value(balance, max_cost)?,
+    };
+    let tx = tx.with_value(value);
 
     let tx_bytes = signer.sign_tx_raw(tx).await?;
 
     let tx_hash = provider.send_raw_transaction(tx_bytes).await?;
-    Ok(tx_hash)
+    Ok((tx_hash, value))
+}
+
+/// What a drain sends: the balance minus the most the transaction can cost.
+pub(super) fn drain_value(balance: U256, max_cost: U256) -> anyhow::Result<U256> {
+    match balance.checked_sub(max_cost) {
+        Some(value) if !value.is_zero() => Ok(value),
+        _ => bail!(
+            "balance {} does not cover the transaction fee {}",
+            alloy_primitives::utils::format_ether(balance),
+            alloy_primitives::utils::format_ether(max_cost)
+        ),
+    }
 }
 
 /// Wait for a defunding transaction to be mined, with the funding poll settings.
@@ -292,4 +393,27 @@ pub(super) async fn wait_for_defund_tx(
         Duration::from_millis(signer_args.funding_txn_poll_interval_ms),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::utils::parse_ether;
+
+    use super::*;
+
+    #[test]
+    fn drain_sends_the_balance_minus_the_max_cost() {
+        let ether = |s| parse_ether(s).unwrap();
+        assert_eq!(
+            drain_value(ether("0.1"), ether("0.0001")).unwrap(),
+            ether("0.0999")
+        );
+        let err = drain_value(ether("0.0001"), ether("0.0001")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("balance 0.000100000000000000 does not cover the transaction fee"),
+            "{err}"
+        );
+        assert!(drain_value(U256::ZERO, ether("0.0001")).is_err());
+    }
 }

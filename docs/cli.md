@@ -394,14 +394,17 @@ $ ./rundler admin list-signers --signer.layout mapping --signer.mapping_path s3:
 
 #### Defunding mapped signers
 
-`rundler admin defund-signers` with `--signer.layout mapping` moves the balance above `--signer.fund_to` out of the keys you select, and always leaves `fund_to` in each key. It reads the same mapping settings as `list-signers` and checks them the same way.
+`rundler admin defund-signers` with `--signer.layout mapping` moves the balance above `--signer.fund_to` out of the keys you select, leaving `fund_to` in each key. With `--drain` it empties keys no node registers instead. It reads the same mapping settings as `list-signers` and checks them the same way.
 
-- **Selection:** `--keys` (addresses or KMS key ids, comma separated), `--entry-point` and `--group`. A key is defunded if it matches every selector given. At least one selector is required, and a `--keys` entry that isn't in the mapping fails the run. `--count` is not used.
+- **Selection:** `--keys` (addresses or KMS key ids, comma separated), `--entry-point`, `--group` and `--unused` (keys at a position at or above `--signer.counts` for their entry point, which no node registers). A key is defunded if it matches every selector given. At least one selector is required, and a `--keys` entry that isn't in the mapping fails the run. `--count` is not used.
+- **Amount:** `balance - fund_to` by default. With `--drain`, the balance minus the most the transfer can cost: 50,000 gas at the max fee per gas, plus on Arbitrum the DA gas and on OP-stack chains twice the estimated L1 data fee. The plan shows one fee estimate; each transaction recomputes it from the key's balance at send time, and what isn't charged stays in the key. `--drain` refuses a selection with keys a node registers, since the node would send with them and its funder would refill them, and it doesn't need `fund_to`.
 - **Destination:** `--to <address>`, or by default each key's own group funding key (the 1st, 2nd or 3rd key in `--signer.aws_kms_key_ids`), whose address is read from its KMS public key.
 - **Dry run by default:** it prints the plan (per key: balance, amount and destination; a total per destination). `--broadcast` sends one transfer per key with something to defund, each signed by that key's KMS key, then prints the new balances. Before signing, every KMS key must resolve to the address in the mapping, or nothing is sent.
 - It takes no lock and doesn't need Redis. A selected key of the group a running node holds may be sending bundles at the same time; a defunding transaction can then collide with the node's nonce and one of the two is rejected or replaced. Only the excess above `fund_to` moves, so the node's funder doesn't react.
 - Signing needs `kms:Sign` on the selected keys. The dry run only needs `kms:GetPublicKey` for the funding keys.
-- With `--log.json` the output is one JSON object per line, tagged with `record` (`defundConfig`, `defundPlan`, `defundTotal`, `defundTx`, `balanceAfter`).
+- With `--log.json` the output is one JSON object per line, tagged with `record` (`defundConfig`, `defundPlan`, `defundTotal`, `defundTx`, `balanceAfter`). `defundConfig` has `drain` and either `fundTo` or `feeReserve`; a sent `defundTx` has the `amount` sent.
+
+To recover the balances of keys after lowering `--signer.counts`: deploy the lower counts, wait until no old node is running and their transactions are mined, then run with `--unused --drain` and the entry points concerned. `--unused` follows the counts given to the command, so run it with the counts the nodes now use.
 
 With the legacy layout, `--to` is required and the selection flags are rejected.
 
@@ -409,6 +412,9 @@ With the legacy layout, `--to` is required and the selection flags are rejected.
 $ ./rundler admin defund-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
     --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
     --signer.fund_to 0.1 --entry-point v0.6 --group b
+
+# Empty the v0.7 keys above the count of 4
+$ ./rundler admin defund-signers --signer.layout mapping ... --entry-point v0.7 --unused --drain
 ```
 
 ## Example Usage

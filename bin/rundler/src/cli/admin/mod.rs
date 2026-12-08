@@ -158,10 +158,13 @@ mod tests {
             "v0.9",
             "--group",
             "a,b",
+            "--unused",
+            "--drain",
         ]) else {
             panic!("expected defund-signers");
         };
         assert_eq!(args.to, None);
+        assert!(args.unused && args.drain);
         assert_eq!(
             args.keys,
             vec!["0x0000000000000000000000000000000000000001", "key-id"]
@@ -170,7 +173,7 @@ mod tests {
         assert_eq!(args.groups, vec![FundingGroup::A, FundingGroup::B]);
         assert_eq!(
             args.mapping_only_flags(),
-            vec!["--keys", "--entry-point", "--group"]
+            vec!["--keys", "--entry-point", "--group", "--unused", "--drain"]
         );
     }
 

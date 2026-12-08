@@ -13,7 +13,8 @@
 
 //! `admin defund-signers` under `--signer.layout mapping`.
 //!
-//! Moves the balance above `fund_to` out of the selected mapped keys: to `--to`, or by
+//! Moves the balance above `fund_to` out of the selected mapped keys, or with `--drain` the
+//! whole balance minus the transaction fee out of keys no pod registers: to `--to`, or by
 //! default to each key's own group funding key. A dry run unless `--broadcast`. Signing uses
 //! plain KMS signers for the selected keys only: no lock, no funder.
 
@@ -36,7 +37,9 @@ use serde_json::{Map, Value, json};
 
 use super::{
     AdminContext,
-    defund_signers::{DefundSignersArgs, send_defund_tx, wait_for_defund_tx},
+    defund_signers::{
+        DefundAmount, DefundSignersArgs, prepare_defund_tx, send_defund_tx, wait_for_defund_tx,
+    },
     mapped::{
         FundingKey, MappedConfig, MappedKey, eth, funding_keys, insert_amount, mapped_keys, object,
         table, write_output,
@@ -51,27 +54,32 @@ pub(super) async fn defund_mapped_signers(
     task_spawner: impl TaskSpawnerExt + 'static,
 ) -> anyhow::Result<()> {
     if args.count.is_some() {
-        bail!(
-            "--count is not used with --signer.layout mapping; select keys with --keys, --entry-point or --group"
-        );
+        bail!("--count is not used with --signer.layout mapping; select keys with {SELECTORS}");
     }
-    let fund_to = args
-        .signer_args
-        .fund_to
-        .context("SIGNER_FUND_TO must be set: defunding keeps fund_to in each key")?;
+    let fund_to = if args.drain {
+        None
+    } else {
+        Some(args.signer_args.fund_to.context(
+            "SIGNER_FUND_TO must be set: defunding keeps fund_to in each key (or pass --drain)",
+        )?)
+    };
     let selection = Selection {
         keys: args.keys.clone(),
         entry_points: args.entry_points.clone(),
         groups: args.groups.clone(),
+        unused: args.unused,
     };
     // Check the selection before any network call
     if selection.is_empty() {
-        bail!("select keys with --keys, --entry-point or --group");
+        bail!("select keys with {SELECTORS}");
     }
 
     let config = MappedConfig::load(&args.signer_args, ctx).await?;
     let keys = mapped_keys(&config.mapping, &config.counts);
     let selected = selection.select(&keys)?;
+    if args.drain {
+        check_drain(&selected)?;
+    }
     let destination = match args.to {
         Some(address) => Destination::Address(address),
         None => {
@@ -86,7 +94,29 @@ pub(super) async fn defund_mapped_signers(
         .context("should read balances")?
         .into_iter()
         .collect::<HashMap<_, _>>();
-    let plan = build_plan(&selected, &balances, fund_to, &destination);
+    let mode = match fund_to {
+        Some(fund_to) => AmountRule::KeepFundTo(fund_to),
+        None => {
+            // One estimate for the plan; each transaction recomputes its own at send time
+            let key = selected[0];
+            let max_balance = balances.values().copied().max().unwrap_or_default();
+            let fee_reserve = prepare_defund_tx(
+                key.address,
+                chain_spec,
+                destination.for_group(key.group).0,
+                max_balance,
+                true,
+                evm,
+                providers.da_gas_oracle(),
+                &args.signer_args,
+            )
+            .await
+            .context("should estimate the transaction fee")?
+            .max_cost;
+            AmountRule::Drain { fee_reserve }
+        }
+    };
+    let plan = build_plan(&selected, &balances, mode, &destination);
 
     let out = Output { json: ctx.json };
     out.write(&plan.render(ctx.json, args.broadcast))?;
@@ -125,17 +155,28 @@ pub(super) async fn defund_mapped_signers(
             let signer = signer_manager
                 .lease_signer_by_address(&address)
                 .context("should lease the key's signer")?;
-            let tx_hash = send_defund_tx(
+            let amount = match plan.mode {
+                AmountRule::KeepFundTo(_) => DefundAmount::Exact(row.amount),
+                AmountRule::Drain { .. } => DefundAmount::Drain,
+            };
+            let (tx_hash, amount) = send_defund_tx(
                 &signer,
                 chain_spec,
                 row.to,
-                row.amount,
+                amount,
                 evm,
                 da_gas_oracle,
                 signer_args,
             )
             .await?;
-            out.write(&TxEvent::Sent { address, tx_hash }.render(out.json))?;
+            out.write(
+                &TxEvent::Sent {
+                    address,
+                    tx_hash,
+                    amount,
+                }
+                .render(out.json),
+            )?;
             wait_for_defund_tx(evm, tx_hash, signer_args).await?;
             Ok::<_, anyhow::Error>(tx_hash)
         }
@@ -187,6 +228,8 @@ impl Output {
     }
 }
 
+const SELECTORS: &str = "--keys, --entry-point, --group or --unused";
+
 /// Which keys to defund. A key must match every selector that is set.
 #[derive(Debug, Default)]
 pub(super) struct Selection {
@@ -194,11 +237,16 @@ pub(super) struct Selection {
     keys: Vec<String>,
     entry_points: Vec<EntryPointVersion>,
     groups: Vec<FundingGroup>,
+    /// Only keys no pod registers
+    unused: bool,
 }
 
 impl Selection {
     fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.entry_points.is_empty() && self.groups.is_empty()
+        self.keys.is_empty()
+            && self.entry_points.is_empty()
+            && self.groups.is_empty()
+            && !self.unused
     }
 
     fn matches_key(key: &MappedKey, wanted: &str) -> bool {
@@ -210,7 +258,7 @@ impl Selection {
 
     pub(super) fn select<'a>(&self, keys: &'a [MappedKey]) -> anyhow::Result<Vec<&'a MappedKey>> {
         if self.is_empty() {
-            bail!("select keys with --keys, --entry-point or --group");
+            bail!("select keys with {SELECTORS}");
         }
         for wanted in &self.keys {
             if !keys.iter().any(|key| Self::matches_key(key, wanted)) {
@@ -224,12 +272,58 @@ impl Selection {
                     && (self.entry_points.is_empty()
                         || self.entry_points.contains(&key.entry_point))
                     && (self.groups.is_empty() || self.groups.contains(&key.group))
+                    && (!self.unused || !key.selected)
             })
             .collect::<Vec<_>>();
         if selected.is_empty() {
             bail!("no mapped key matches the selection");
         }
         Ok(selected)
+    }
+}
+
+/// `--drain` empties keys, so it refuses keys a pod registers: the pod would send with them
+/// and the funder would refill them.
+pub(super) fn check_drain(selected: &[&MappedKey]) -> anyhow::Result<()> {
+    let in_use = selected
+        .iter()
+        .filter(|key| key.selected)
+        .map(|key| {
+            format!(
+                "{}/{}/{} {}",
+                entry_point_name(key.entry_point),
+                key.group,
+                key.position,
+                key.address
+            )
+        })
+        .collect::<Vec<_>>();
+    if !in_use.is_empty() {
+        bail!(
+            "--drain only empties keys no pod registers (position at or above SIGNER_COUNTS), but the selection has {} that pods register: [{}]. Add --unused or narrow the selection",
+            in_use.len(),
+            in_use.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// How much moves out of each key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AmountRule {
+    /// `balance - fund_to`
+    KeepFundTo(U256),
+    /// `balance - fee_reserve`, the estimated most a transfer can cost
+    Drain { fee_reserve: U256 },
+}
+
+impl AmountRule {
+    fn amount(&self, balance: U256) -> U256 {
+        match self {
+            AmountRule::KeepFundTo(keep) | AmountRule::Drain { fee_reserve: keep } => {
+                balance.saturating_sub(*keep)
+            }
+        }
     }
 }
 
@@ -261,7 +355,7 @@ impl Destination {
 pub(super) struct PlanRow {
     key: MappedKey,
     balance: U256,
-    /// `balance - fund_to`, or 0 if the key is at or below `fund_to`
+    /// See [`AmountRule`]; 0 if the key has nothing to move
     amount: U256,
     to: Address,
     /// Set when `to` is the key's own group funding key
@@ -278,7 +372,7 @@ pub(super) struct Total {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Plan {
-    fund_to: U256,
+    mode: AmountRule,
     rows: Vec<PlanRow>,
     /// Per destination, in order of first use; only keys with something to defund
     totals: Vec<Total>,
@@ -287,7 +381,7 @@ pub(super) struct Plan {
 pub(super) fn build_plan(
     selected: &[&MappedKey],
     balances: &HashMap<Address, U256>,
-    fund_to: U256,
+    mode: AmountRule,
     destination: &Destination,
 ) -> Plan {
     let rows = selected
@@ -298,7 +392,7 @@ pub(super) fn build_plan(
             PlanRow {
                 key: (*key).clone(),
                 balance,
-                amount: balance.saturating_sub(fund_to),
+                amount: mode.amount(balance),
                 to,
                 to_funding_group,
             }
@@ -321,11 +415,7 @@ pub(super) fn build_plan(
         }
     }
 
-    Plan {
-        fund_to,
-        rows,
-        totals,
-    }
+    Plan { mode, rows, totals }
 }
 
 fn destination_label(to: Address, group: Option<FundingGroup>) -> String {
@@ -351,7 +441,18 @@ impl Plan {
         } else {
             "dry run; pass --broadcast to send"
         };
-        let _ = writeln!(out, "Defund plan ({mode}). fund_to {}", eth(self.fund_to));
+        match self.mode {
+            AmountRule::KeepFundTo(fund_to) => {
+                let _ = writeln!(out, "Defund plan ({mode}). fund_to {}", eth(fund_to));
+            }
+            AmountRule::Drain { fee_reserve } => {
+                let _ = writeln!(
+                    out,
+                    "Drain plan ({mode}). Fee reserve {} (estimated; each transaction recomputes it)",
+                    eth(fee_reserve)
+                );
+            }
+        }
         let rows = self
             .rows
             .iter()
@@ -386,9 +487,13 @@ impl Plan {
             &rows,
         ));
         if self.totals.is_empty() {
+            let limit = match self.mode {
+                AmountRule::KeepFundTo(_) => "fund_to",
+                AmountRule::Drain { .. } => "the fee reserve",
+            };
             let _ = writeln!(
                 out,
-                "Nothing to defund: every selected key is at or below fund_to."
+                "Nothing to defund: every selected key is at or below {limit}."
             );
         }
         for total in &self.totals {
@@ -411,7 +516,16 @@ impl Plan {
             "broadcast": broadcast,
             "selected": self.rows.len(),
         }));
-        insert_amount(&mut record, "fundTo", self.fund_to);
+        match self.mode {
+            AmountRule::KeepFundTo(fund_to) => {
+                record.insert("drain".to_string(), json!(false));
+                insert_amount(&mut record, "fundTo", fund_to);
+            }
+            AmountRule::Drain { fee_reserve } => {
+                record.insert("drain".to_string(), json!(true));
+                insert_amount(&mut record, "feeReserve", fee_reserve);
+            }
+        }
         records.push(record);
 
         for r in &self.rows {
@@ -462,19 +576,37 @@ fn json_lines(records: Vec<Map<String, Value>>) -> String {
 /// Progress of one defunding transaction.
 #[derive(Debug)]
 enum TxEvent {
-    Sent { address: Address, tx_hash: TxHash },
-    Mined { address: Address, tx_hash: TxHash },
-    Failed { address: Address, error: String },
+    Sent {
+        address: Address,
+        tx_hash: TxHash,
+        amount: U256,
+    },
+    Mined {
+        address: Address,
+        tx_hash: TxHash,
+    },
+    Failed {
+        address: Address,
+        error: String,
+    },
 }
 
 impl TxEvent {
     fn render(&self, json: bool) -> String {
         if json {
             let record = match self {
-                TxEvent::Sent { address, tx_hash } => json!({
-                    "record": "defundTx", "address": address.to_string(),
-                    "txHash": tx_hash.to_string(), "status": "sent",
-                }),
+                TxEvent::Sent {
+                    address,
+                    tx_hash,
+                    amount,
+                } => {
+                    let mut record = object(json!({
+                        "record": "defundTx", "address": address.to_string(),
+                        "txHash": tx_hash.to_string(), "status": "sent",
+                    }));
+                    insert_amount(&mut record, "amount", *amount);
+                    Value::Object(record)
+                }
                 TxEvent::Mined { address, tx_hash } => json!({
                     "record": "defundTx", "address": address.to_string(),
                     "txHash": tx_hash.to_string(), "status": "mined",
@@ -487,7 +619,11 @@ impl TxEvent {
             format!("{record}\n")
         } else {
             match self {
-                TxEvent::Sent { address, tx_hash } => format!("sent {tx_hash} from {address}\n"),
+                TxEvent::Sent {
+                    address,
+                    tx_hash,
+                    amount,
+                } => format!("sent {tx_hash} from {address}: {}\n", eth(*amount)),
                 TxEvent::Mined { address, tx_hash } => format!("mined {tx_hash} from {address}\n"),
                 TxEvent::Failed { address, error } => format!("error from {address}: {error}\n"),
             }
@@ -589,6 +725,7 @@ mod tests {
             keys: keys.iter().map(|k| k.to_string()).collect(),
             entry_points: entry_points.to_vec(),
             groups: groups.to_vec(),
+            unused: false,
         }
     }
 
@@ -657,7 +794,7 @@ mod tests {
         let plan = build_plan(
             &selected,
             &balances,
-            ether("0.1"),
+            AmountRule::KeepFundTo(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
 
@@ -686,7 +823,7 @@ mod tests {
         let plan = build_plan(
             &selected,
             &balances,
-            ether("0.1"),
+            AmountRule::KeepFundTo(ether("0.1")),
             &Destination::Address(to),
         );
         assert!(
@@ -719,7 +856,7 @@ mod tests {
         let plan = build_plan(
             &v09_a,
             &balances,
-            ether("0.1"),
+            AmountRule::KeepFundTo(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
         let expected = format!(
@@ -737,7 +874,7 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let nothing = build_plan(
             &v09_a[1..],
             &balances,
-            ether("0.1"),
+            AmountRule::KeepFundTo(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
         assert!(
@@ -760,7 +897,7 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let plan = build_plan(
             &selected,
             &balances,
-            ether("0.1"),
+            AmountRule::KeepFundTo(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
         let records = plan
@@ -773,12 +910,23 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         assert_eq!(records[0]["record"], "defundConfig");
         assert_eq!(records[0]["broadcast"], true);
         assert_eq!(records[0]["fundTo"], "0.1");
+        assert_eq!(records[0]["drain"], false);
         assert_eq!(records[1]["record"], "defundPlan");
         assert_eq!(records[1]["amount"], "0.05");
         assert_eq!(records[1]["amountWei"], "50000000000000000");
         assert_eq!(records[1]["toFundingGroup"], "a");
         assert_eq!(records[7]["record"], "defundTotal");
         assert_eq!(records[7]["keys"], 2);
+
+        let event = TxEvent::Sent {
+            address: Address::ZERO,
+            tx_hash: TxHash::ZERO,
+            amount: ether("0.25"),
+        }
+        .render(true);
+        let event: Value = serde_json::from_str(event.trim()).unwrap();
+        assert_eq!(event["status"], "sent");
+        assert_eq!(event["amount"], "0.25");
 
         let event = TxEvent::Failed {
             address: Address::ZERO,
@@ -812,5 +960,122 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let msg = err.to_string();
         assert!(msg.contains(&keys[1].address.to_string()), "{msg}");
         assert!(msg.contains(&wrong.to_string()), "{msg}");
+    }
+
+    #[test]
+    fn unused_selects_keys_no_pod_registers() {
+        // Counts of 1: only position 0 of each (entry point, group) is registered
+        let keys = keys();
+        let unused = Selection {
+            unused: true,
+            ..Default::default()
+        }
+        .select(&keys)
+        .unwrap();
+        assert!(!unused.is_empty());
+        assert!(unused.iter().all(|k| !k.selected && k.position >= 1));
+        assert_eq!(unused.len(), keys.iter().filter(|k| !k.selected).count());
+
+        // Combined with the other filters
+        let v07_b_unused = Selection {
+            entry_points: vec![EntryPointVersion::V0_7],
+            groups: vec![FundingGroup::B],
+            unused: true,
+            ..Default::default()
+        }
+        .select(&keys)
+        .unwrap();
+        assert_eq!(v07_b_unused.len(), 1);
+        assert_eq!(v07_b_unused[0].position, 1);
+
+        // A registered key asked for by --keys doesn't pass --unused
+        let registered = keys.iter().find(|k| k.selected).unwrap();
+        let err = Selection {
+            keys: vec![registered.kms_key_id.clone()],
+            unused: true,
+            ..Default::default()
+        }
+        .select(&keys)
+        .unwrap_err();
+        assert!(err.to_string().contains("no mapped key matches"), "{err}");
+    }
+
+    #[test]
+    fn drain_refuses_registered_keys() {
+        let keys = keys();
+        let v07_b = selection(&[], &[EntryPointVersion::V0_7], &[FundingGroup::B])
+            .select(&keys)
+            .unwrap();
+        let err = check_drain(&v07_b).unwrap_err().to_string();
+        assert!(err.contains("has 1 that pods register"), "{err}");
+        assert!(
+            err.contains(&format!("v0.7/b/0 {}", v07_b[0].address)),
+            "{err}"
+        );
+        assert!(err.contains("Add --unused"), "{err}");
+
+        let unused = v07_b
+            .iter()
+            .copied()
+            .filter(|k| !k.selected)
+            .collect::<Vec<_>>();
+        check_drain(&unused).unwrap();
+    }
+
+    #[test]
+    fn drain_plan_leaves_the_fee_reserve() {
+        let keys = keys();
+        let unused = Selection {
+            entry_points: vec![EntryPointVersion::V0_7],
+            groups: vec![FundingGroup::A, FundingGroup::B],
+            unused: true,
+            ..Default::default()
+        }
+        .select(&keys)
+        .unwrap();
+        assert_eq!(unused.len(), 2);
+        let balances = HashMap::from([
+            (unused[0].address, ether("0.1")),
+            (unused[1].address, ether("0.00001")),
+        ]);
+        let plan = build_plan(
+            &unused,
+            &balances,
+            AmountRule::Drain {
+                fee_reserve: ether("0.0001"),
+            },
+            &Destination::OwnFundingKey(funding()),
+        );
+        assert_eq!(plan.rows[0].amount, ether("0.0999"));
+        // Below the reserve: nothing to move
+        assert_eq!(plan.rows[1].amount, U256::ZERO);
+        assert_eq!(plan.totals.len(), 1);
+
+        let text = plan.render_text(false);
+        assert!(
+            text.starts_with(
+                "Drain plan (dry run; pass --broadcast to send). Fee reserve 0.0001 (estimated"
+            ),
+            "{text}"
+        );
+        let config: Value =
+            serde_json::from_str(plan.render_json_lines(false).lines().next().unwrap()).unwrap();
+        assert_eq!(config["drain"], true);
+        assert_eq!(config["feeReserve"], "0.0001");
+        assert!(config.get("fundTo").is_none());
+
+        let nothing = build_plan(
+            &unused[1..],
+            &balances,
+            AmountRule::Drain {
+                fee_reserve: ether("0.0001"),
+            },
+            &Destination::OwnFundingKey(funding()),
+        );
+        assert!(
+            nothing
+                .render_text(false)
+                .contains("every selected key is at or below the fee reserve.")
+        );
     }
 }
