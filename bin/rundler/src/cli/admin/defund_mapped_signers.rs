@@ -22,6 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
     io,
+    time::Duration,
 };
 
 use alloy_network::ReceiptResponse;
@@ -179,7 +180,13 @@ pub(super) async fn defund_mapped_signers(
                 .render(out.json),
             )?;
             let receipt = wait_for_defund_tx(evm, tx_hash, signer_args).await?;
-            Ok::<_, anyhow::Error>((tx_hash, receipt.block_number()))
+            let block = receipt.block_number();
+            if block.is_none() {
+                eprintln!(
+                    "warning: the receipt of {tx_hash} has no block number; its balance after is read at \"latest\""
+                );
+            }
+            Ok::<_, anyhow::Error>((tx_hash, block))
         }
         .await;
         let event = match &result {
@@ -643,22 +650,41 @@ struct BalanceAfter {
     block: Option<u64>,
 }
 
+/// Tries to read a balance at the block its transfer was mined in, a second apart
+const BALANCE_AT_BLOCK_ATTEMPTS: usize = 5;
+
 /// Read the balance at the block the transfer was mined in. "latest" can be answered by a
 /// node behind the one that returned the receipt and show the balance from before the
-/// transfer. Falls back to "latest" if the transfer failed or the node doesn't have the block.
+/// transfer; such a node can also not have the block yet, so the read is retried. Falls back
+/// to "latest", with a warning on stderr, if the transfer failed or the reads keep failing.
 async fn balance_after(
     evm: &impl EvmProvider,
     address: Address,
     mined_in: Option<u64>,
 ) -> anyhow::Result<BalanceAfter> {
-    if let Some(block) = mined_in
-        && let Ok(balance) = evm.get_balance(address, Some(BlockId::number(block))).await
-    {
-        return Ok(BalanceAfter {
-            address,
-            balance,
-            block: Some(block),
-        });
+    if let Some(block) = mined_in {
+        let mut last_error = None;
+        for attempt in 1..=BALANCE_AT_BLOCK_ATTEMPTS {
+            match evm.get_balance(address, Some(BlockId::number(block))).await {
+                Ok(balance) => {
+                    return Ok(BalanceAfter {
+                        address,
+                        balance,
+                        block: Some(block),
+                    });
+                }
+                Err(error) => last_error = Some(error),
+            }
+            if attempt < BALANCE_AT_BLOCK_ATTEMPTS {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        if let Some(error) = last_error {
+            // stderr: stdout carries the report, and may be filtered for records
+            eprintln!(
+                "warning: could not read the balance of {address} at block {block} after {BALANCE_AT_BLOCK_ATTEMPTS} attempts, showing \"latest\": {error:#}"
+            );
+        }
     }
     let balance = evm
         .get_balance(address, None)
