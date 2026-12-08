@@ -253,10 +253,19 @@ impl LocalBuilderServerRunner {
                 Some(req) = self.req_receiver.recv() => {
                     let resp: BuilderResult<ServerResponse> = match req.request {
                         ServerRequestKind::SendSponsoredDelegation { auth, valid_until } => {
-                            match self.delegation_handle.send_delegation(auth, valid_until).await {
-                                Ok(id) => Ok(ServerResponse::SendSponsoredDelegation { id }),
-                                Err(e) => Err(e),
-                            }
+                            // The response can wait on a receipt lookup; don't hold up the loop.
+                            let handle = self.delegation_handle.clone();
+                            let response = req.response;
+                            tokio::spawn(async move {
+                                let resp = handle
+                                    .send_delegation(auth, valid_until)
+                                    .await
+                                    .map(|id| ServerResponse::SendSponsoredDelegation { id });
+                                if response.send(resp).is_err() {
+                                    tracing::error!("failed to send delegation response");
+                                }
+                            });
+                            continue;
                         }
 
                         ServerRequestKind::GetDelegationStatus { id } => {
