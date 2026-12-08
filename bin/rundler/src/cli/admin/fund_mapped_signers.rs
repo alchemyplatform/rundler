@@ -174,6 +174,8 @@ async fn fund_group<P: Providers + 'static>(
     providers: &P,
     task_spawner: &(impl TaskSpawnerExt + 'static),
 ) -> anyhow::Result<()> {
+    let fund_below = funding_settings.fund_below_balance;
+    let poll_interval = funding_settings.poll_interval;
     let scheme = SigningScheme::KmsFunding {
         subkeys_by_key_id: HashMap::from([(
             funding_key.kms_key_id.clone(),
@@ -197,20 +199,46 @@ async fn fund_group<P: Providers + 'static>(
     .context("should create the funding key and the KMS signers to fund")?;
     check_addresses(to_fund, &signer_manager.addresses())?;
 
+    // Wakes the funder, which reads the balances itself and funds the keys below fund_below.
+    // With auto_fund off the signer statuses never say "needs funding", so
+    // `wait_for_available` would return at once; wait for the balances instead.
     signer_manager.fund_signers()?;
-    tokio::time::timeout(
-        FUND_TIMEOUT,
-        signer_manager.wait_for_available(to_fund.len()),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "funding did not finish within {}s; check funding key {} and the funder log lines",
-            FUND_TIMEOUT.as_secs(),
-            funding_key.address
-        )
-    })??;
-    Ok(())
+    let addresses = to_fund.iter().map(|k| k.address).collect::<Vec<_>>();
+    let deadline = tokio::time::Instant::now() + FUND_TIMEOUT;
+    loop {
+        tokio::time::sleep(poll_interval).await;
+        let balances = providers
+            .evm()
+            .get_balances(addresses.clone())
+            .await
+            .context("should read the balances being funded")?;
+        let below = still_below(&balances, fund_below);
+        if below.is_empty() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "funding did not finish within {}s: {} keys are still below fund_below ({}). Check funding key {} and the funder log lines",
+                FUND_TIMEOUT.as_secs(),
+                below.len(),
+                below
+                    .iter()
+                    .map(Address::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                funding_key.address
+            );
+        }
+    }
+}
+
+/// The keys whose balance is still below `fund_below`.
+fn still_below(balances: &[(Address, U256)], fund_below: U256) -> Vec<Address> {
+    balances
+        .iter()
+        .filter(|(_, balance)| *balance < fund_below)
+        .map(|(address, _)| *address)
+        .collect()
 }
 
 /// Writes to stdout; a closed pipe is not an error.
@@ -653,6 +681,14 @@ Total: 0.1 for 1 keys. Funding key b is short by 0.05: top it up first.
                 .render_text(false)
                 .contains("Nothing to fund in group b: every key is at or above fund_below.")
         );
+    }
+
+    #[test]
+    fn funding_is_done_when_no_key_is_below_fund_below() {
+        let (a, b) = (Address::with_last_byte(1), Address::with_last_byte(2));
+        let balances = [(a, ether("0.12")), (b, ether("0.1"))];
+        assert_eq!(still_below(&balances, ether("0.12")), vec![b]);
+        assert!(still_below(&balances, ether("0.1")).is_empty());
     }
 
     #[test]
