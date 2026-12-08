@@ -2440,16 +2440,16 @@ mod tests {
         let max_ops = 3;
         conf.max_size_of_pool_bytes = max_ops * mem_size_of_ordered_pool_op();
 
-        let sample = create_op(Address::random(), 0, 10);
-        let pvg = sample.uo.pre_verification_gas();
-        let da_pvg = sample
+        let pvg = create_op(Address::random(), 0, 10)
             .uo
-            .pre_verification_da_gas_limit(&conf.chain_spec, Some(1));
+            .pre_verification_gas();
 
+        // The required PVG varies by a few gas with the random sender bytes, so the DA gas alone
+        // must exceed the op's PVG for maintenance to make it ineligible.
         let mut oracle = MockDAGasOracleSync::default();
         oracle
             .expect_calc_da_gas_sync()
-            .returning(move |_, _, _, _| da_pvg + 1);
+            .returning(move |_, _, _, _| pvg + 1);
         let mut pool = pool_with_conf_oracle(conf, oracle);
 
         for i in 0..max_ops {
