@@ -479,6 +479,8 @@ where
         // Compute the worst case total gas limit by assuming the UO is in its own bundle and that its
         // paymaster requires a post-op, matching the largest gas limit the builder can size it with.
         // This is conservative and potentially may invalidate some very large UOs that would otherwise be valid.
+        // The UO's state gas (`state_pre_verification_gas`) is left out: it depends on state at
+        // bundle time, and the builder lets a UO bundled alone go over the cap by it.
         let gas_limit = op.bundle_computation_gas_limit_with_post_op(chain_spec, Some(1), true);
         if gas_limit > max_bundle_execution_gas {
             violations.push(PrecheckViolation::TotalGasLimitTooHigh(
@@ -695,7 +697,7 @@ where
 
         // pending transaction count check, if enabled
         if let Some(pending_transaction_count) = authority_data.pending_transaction_count
-            && pending_transaction_count - authority_data.latest_transaction_count > 1
+            && pending_transaction_count.saturating_sub(authority_data.latest_transaction_count) > 1
         {
             violations.push(
                 PrecheckViolation::Eip7702SenderPendingTransactionCountTooHigh(
@@ -2628,6 +2630,23 @@ mod tests {
             let res = prechecker.check_eip7702_init(
                 &op,
                 &get_authority_data(5, Some(6)),
+                &UserOperationPermissions::default(),
+            );
+
+            assert!(res.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_check_eip7702_pending_tx_count_below_latest() {
+            let (cs, prechecker) = create_base_config_v07();
+
+            let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
+                .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 5).await)
+                .build();
+
+            let res = prechecker.check_eip7702_init(
+                &op,
+                &get_authority_data(5, Some(3)),
                 &UserOperationPermissions::default(),
             );
 

@@ -459,9 +459,7 @@ impl OpPool for OpPoolImpl {
             .iter()
             .map(|eu| eu.try_into())
             .collect::<Result<Vec<EntityUpdate>, _>>()
-            .map_err(|e| {
-                Status::internal(format!("Failed to convert to proto entity update: {}", e))
-            })?;
+            .map_err(|e| Status::invalid_argument(format!("Invalid entity update: {}", e)))?;
 
         let resp = match self.local_pool.update_entities(ep, entity_updates).await {
             Ok(_) => UpdateEntitiesResponse {

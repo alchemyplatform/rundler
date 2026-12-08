@@ -958,16 +958,14 @@ where
                 self.reputation.handle_srep_050_penalty(entity.address);
             }
             EntityUpdateType::PaymasterOpsSeenDecrement => {
-                assert!(
-                    entity.is_paymaster(),
-                    "Attempted to add EREP-015 paymaster amendment for non-paymaster entity"
-                );
-                self.reputation.handle_erep_015_amendment(
-                    entity.address,
-                    update
-                        .value
-                        .expect("PaymasterOpsSeenDecrement must carry an explicit decrement value"),
-                );
+                let Some(value) = update.value.filter(|_| entity.is_paymaster()) else {
+                    tracing::warn!(
+                        "Ignoring PaymasterOpsSeenDecrement for {entity:?}: requires a paymaster entity and a decrement value"
+                    );
+                    return;
+                };
+                self.reputation
+                    .handle_erep_015_amendment(entity.address, value);
             }
         }
 
@@ -1213,6 +1211,56 @@ mod tests {
     };
     const THROTTLE_SLACK: u64 = 5;
     const BAN_SLACK: u64 = 10;
+
+    #[test]
+    fn paymaster_decrement_without_value_is_ignored() {
+        let pool = create_pool(vec![]);
+        let paymaster = Address::random();
+        pool.set_reputation(paymaster, 10, 0);
+
+        pool.update_entity(EntityUpdate {
+            entity: Entity::paymaster(paymaster),
+            update_type: EntityUpdateType::PaymasterOpsSeenDecrement,
+            value: None,
+        });
+
+        let rep = pool.dump_reputation();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].ops_seen, 10);
+    }
+
+    #[test]
+    fn paymaster_decrement_for_non_paymaster_is_ignored() {
+        let pool = create_pool(vec![]);
+        let account = Address::random();
+        pool.set_reputation(account, 10, 0);
+
+        pool.update_entity(EntityUpdate {
+            entity: Entity::account(account),
+            update_type: EntityUpdateType::PaymasterOpsSeenDecrement,
+            value: Some(1),
+        });
+
+        let rep = pool.dump_reputation();
+        assert_eq!(rep.len(), 1);
+        assert_eq!(rep[0].ops_seen, 10);
+    }
+
+    #[test]
+    fn paymaster_decrement_applies_value() {
+        let pool = create_pool(vec![]);
+        let paymaster = Address::random();
+        pool.set_reputation(paymaster, 10, 0);
+
+        pool.update_entity(EntityUpdate {
+            entity: Entity::paymaster(paymaster),
+            update_type: EntityUpdateType::PaymasterOpsSeenDecrement,
+            value: Some(1),
+        });
+
+        let rep = pool.dump_reputation();
+        assert_eq!(rep[0].ops_seen, 9);
+    }
 
     #[tokio::test]
     async fn add_single_op() {

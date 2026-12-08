@@ -60,7 +60,7 @@ use tracing::{debug, error, info, warn};
 use crate::emit::{BuilderEvent, ConditionNotMetReason, OpRejectionReason, SkipReason};
 
 /// Extra buffer percent to add on the bundle transaction gas estimate to be sure it will be enough
-const BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT: u32 = 5;
+pub const BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT: u32 = 5;
 
 #[derive(Debug)]
 pub(crate) struct Bundle<UO: UserOperation> {
@@ -1079,10 +1079,14 @@ where
                     &po,
                 ));
 
-            // Limit by max bundle computation gas (excluding DA gas)
+            // Limit by max bundle computation gas (excluding DA gas). An op bundled alone may go
+            // over it by its state gas.
             let bundle_computation_gas_limit =
                 context_with_op.get_bundle_computation_gas_limit(chain_spec);
-            if bundle_computation_gas_limit > self.settings.max_bundle_gas {
+            if bundle_computation_gas_limit
+                .saturating_sub(context_with_op.state_gas_allowed_over_cap())
+                > self.settings.max_bundle_gas
+            {
                 self.emit(BuilderEvent::skipped_op(
                     self.builder_tag.clone(),
                     op.hash(),
@@ -1350,8 +1354,9 @@ where
         let (gas_limit, handle_ops_out) = if let Some(gas_limit) = context.reservoir_tx_gas() {
             // A reservoir-mode op alone: `tx.gas = 2^24 + R` exactly, so the transaction's
             // state-gas reservoir is exactly what the op's PVG pays for. No overhead multiplier
-            // (it would enlarge the reservoir). The op's computation gas must fit in the 2^24
-            // execution budget, which startup ensures through `max_bundle_execution_gas`.
+            // (it would enlarge the reservoir). The op's computation gas, with its state gas,
+            // must fit in the 2^24 execution budget, which startup ensures: see
+            // `state_gas_allowed_over_cap`.
             let computation = context.get_bundle_computation_gas_limit(chain_spec);
             if computation > u128::from(TX_MAX_GAS_LIMIT) {
                 warn!(
@@ -2397,6 +2402,24 @@ impl<UO: UserOperation> ProposalContext<UO> {
         self.get_bundle_gas_limit_inner(chain_spec, false)
     }
 
+    /// How far this bundle's computation gas may go over `max_bundle_gas`: the op's state gas
+    /// when the bundle has one op, else 0.
+    ///
+    /// Admission and gas estimation cap an op's computation gas without its state gas, which
+    /// depends on state at bundle time (the refund write that re-creates an empty deposit slot,
+    /// `UserOperation::state_pre_verification_gas`). So an op bundled alone may go over the cap
+    /// by its state gas, or an op they admit could be skipped by every bundle until it expires.
+    /// Startup checks that the cap, plus the most state gas an op can have, fits the transaction
+    /// gas limit and 2^24 with the transaction gas overhead. In a bundle of several ops, all
+    /// their state gas counts.
+    fn state_gas_allowed_over_cap(&self) -> u128 {
+        let mut ops = self.iter_ops_with_simulations();
+        match (ops.next(), ops.next()) {
+            (Some(op), None) => op.state_gas,
+            _ => 0,
+        }
+    }
+
     /// `tx.gas` of a reservoir-mode bundle (`2^24 + R`), if this context is exactly one
     /// reservoir-mode op
     fn reservoir_tx_gas(&self) -> Option<u128> {
@@ -2754,8 +2777,8 @@ mod tests {
     };
     use rundler_sim::MockSimulator;
     use rundler_types::{
-        AuthorityState, BundlerSponsorship, UserOperation as _, UserOperationPermissions,
-        ValidTimeRange,
+        AuthorityState, BundlerSponsorship, UserOperation as UserOperationTrait,
+        UserOperationPermissions, ValidTimeRange,
         aggregator::{
             AggregatorCosts, MockSignatureAggregator, SignatureAggregator, SignatureAggregatorError,
         },
@@ -2764,6 +2787,10 @@ mod tests {
         pool::SimulationViolation,
         proxy::MockSubmissionProxy,
         v0_6::{UserOperation, UserOperationBuilder, UserOperationRequiredFields},
+        v0_7::{
+            UserOperationBuilder as UserOperationBuilderV0_7,
+            UserOperationRequiredFields as UserOperationRequiredFieldsV0_7,
+        },
     };
 
     use super::*;
@@ -4905,13 +4932,24 @@ mod tests {
     }
 
     fn single_op_context(op: UserOperation, state_gas: u128) -> ProposalContext<UserOperation> {
+        single_op_context_with(op, state_gas, false)
+    }
+
+    fn single_op_context_with<UO: UserOperationTrait>(
+        op: UO,
+        state_gas: u128,
+        requires_post_op: bool,
+    ) -> ProposalContext<UO> {
         let mut groups = LinkedHashMap::new();
         groups.insert(
             Address::ZERO,
             AggregatorGroup {
                 ops_with_simulations: vec![OpWithSimulation {
                     op,
-                    simulation: SimulationResult::default(),
+                    simulation: SimulationResult {
+                        requires_post_op,
+                        ..Default::default()
+                    },
                     sponsored_da_gas: 0,
                     state_gas,
                     reservoir_gas: None,
@@ -4965,6 +5003,289 @@ mod tests {
         let without_state = single_op_context(op.clone(), 0).get_bundle_gas_limit(&cs);
         let with_state = single_op_context(op, state_gas).get_bundle_gas_limit(&cs);
         assert_eq!(with_state - without_state, state_gas);
+    }
+
+    #[test]
+    fn test_state_gas_allowed_over_cap_is_that_of_one_op() {
+        let state_gas = 97_920;
+        let one = single_op_context(
+            op_with_sender_call_gas_limit(address(1), 100_000),
+            state_gas,
+        );
+        assert_eq!(one.state_gas_allowed_over_cap(), state_gas);
+
+        // In a bundle of several ops, all their state gas counts
+        let mut two = one.clone();
+        two.groups_by_aggregator
+            .get_mut(&Address::ZERO)
+            .unwrap()
+            .ops_with_simulations
+            .push(OpWithSimulation {
+                op: op_with_sender_call_gas_limit(address(2), 100_000),
+                simulation: SimulationResult::default(),
+                sponsored_da_gas: 0,
+                state_gas,
+                reservoir_gas: None,
+                sponsorship_max_cost: None,
+            });
+        assert_eq!(two.state_gas_allowed_over_cap(), 0);
+    }
+
+    /// Admission caps an op's computation gas without its state gas
+    /// (`bundle_computation_gas_limit_with_post_op` in a bundle of one, with a post-op). For an
+    /// op bundled alone, the builder counts no more than that against `max_bundle_gas`, whatever
+    /// its state gas and whether simulation finds a paymaster post-op, so every op admission
+    /// accepts fits a bundle of its own.
+    #[test]
+    fn test_admission_cap_covers_gas_counted_for_one_op_bundle() {
+        fn check<UO: UserOperationTrait>(case: &str, op: UO, cs: &ChainSpec, state: &PvgState) {
+            let admission_cap = op.bundle_computation_gas_limit_with_post_op(cs, Some(1), true);
+            let state_gas = op.state_pre_verification_gas(cs, state);
+            for requires_post_op in [false, true] {
+                let context = single_op_context_with(op.clone(), state_gas, requires_post_op);
+                let counted = context.get_bundle_computation_gas_limit(cs)
+                    - context.state_gas_allowed_over_cap();
+                assert!(
+                    counted <= admission_cap,
+                    "{case} (post-op {requires_post_op}): the builder counts {counted}, \
+                     admission caps {admission_cap}"
+                );
+            }
+        }
+
+        let zero_deposit = PvgState {
+            sender_deposit_is_zero: Some(true),
+            ..PvgState::unknown()
+        };
+        let funded = PvgState {
+            sender_deposit_is_zero: Some(false),
+            ..PvgState::unknown()
+        };
+        let missing_authority = PvgState {
+            sender_deposit_is_zero: Some(true),
+            authority: Some(AuthorityState::Missing),
+        };
+        let paymaster = Address::repeat_byte(0x01);
+
+        // v0.6 paymaster ops are sized from simulation with this flag, statically without it
+        for v06_bundle_gas_limit_from_simulation in [false, true] {
+            let cs = ChainSpec {
+                v06_bundle_gas_limit_from_simulation,
+                ..glamsterdam_spec()
+            }
+            .at_timestamp(0)
+            .into_owned();
+            assert!(
+                cs.zero_deposit_refund_gas() > 0,
+                "the refund write is priced"
+            );
+
+            let v06 = |paymaster_and_data: Bytes| {
+                UserOperationBuilder::new(
+                    &cs,
+                    UserOperationRequiredFields {
+                        pre_verification_gas: 100_000,
+                        call_gas_limit: 14_000_000,
+                        verification_gas_limit: 200_000,
+                        paymaster_and_data,
+                        ..Default::default()
+                    },
+                )
+                .build()
+            };
+            check("v0.6 self-paying", v06(Bytes::new()), &cs, &zero_deposit);
+            check("v0.6 self-paying, funded", v06(Bytes::new()), &cs, &funded);
+            check(
+                "v0.6 paymaster",
+                v06(paymaster.to_vec().into()),
+                &cs,
+                &zero_deposit,
+            );
+
+            let v07 = || {
+                UserOperationBuilderV0_7::new(
+                    &cs,
+                    EntryPointVersion::V0_7,
+                    UserOperationRequiredFieldsV0_7 {
+                        sender: address(1),
+                        nonce: U256::ZERO,
+                        call_data: Bytes::new(),
+                        signature: Bytes::new(),
+                        call_gas_limit: 14_000_000,
+                        verification_gas_limit: 200_000,
+                        pre_verification_gas: 100_000,
+                        max_priority_fee_per_gas: 0,
+                        max_fee_per_gas: 0,
+                    },
+                )
+            };
+            check("v0.7 self-paying", v07().build(), &cs, &zero_deposit);
+            check("v0.7 self-paying, funded", v07().build(), &cs, &funded);
+            check(
+                "v0.7 paymaster with post-op",
+                v07()
+                    .paymaster(paymaster, 100_000, 300_000, Bytes::new())
+                    .build(),
+                &cs,
+                &zero_deposit,
+            );
+            check(
+                "v0.7 7702 authorization",
+                v07()
+                    .authorization_tuple(Eip7702Auth::new_dummy(cs.id, address(2)))
+                    .build(),
+                &cs,
+                &missing_authority,
+            );
+        }
+    }
+
+    /// An op bundled alone may go over `max_bundle_gas` by its state gas, here the refund write
+    /// of a self-paying sender whose deposit is empty, since admission caps its computation gas
+    /// without it. An op over the cap without its state gas is still skipped, and so is an op
+    /// that fits only without its state gas in a bundle with another op.
+    #[tokio::test]
+    async fn test_op_bundled_alone_may_go_over_max_bundle_gas_by_its_state_gas() {
+        // `mock_make_bundle_at`'s
+        const TARGET_BUNDLE_GAS: u128 = 10_000_000;
+        const MAX_BUNDLE_GAS: u128 = 25_000_000;
+        let cs = ChainSpec {
+            eip7623_enabled: true,
+            glamsterdam_activation: ForkActivation::Genesis,
+            ..Default::default()
+        }
+        .at_timestamp(0)
+        .into_owned();
+        let state_gas = cs.zero_deposit_refund_gas();
+        assert!(state_gas > 0, "the refund write is priced");
+
+        let op = |sender: Address, call_gas_limit: u128| {
+            UserOperationBuilder::new(
+                &cs,
+                UserOperationRequiredFields {
+                    sender,
+                    call_gas_limit,
+                    pre_verification_gas: DEFAULT_PVG,
+                    ..Default::default()
+                },
+            )
+            .build()
+        };
+        // The computation gas of a bundle of `ops`, without their state gas
+        let bundle_computation = |ops: &[UserOperation]| {
+            let mut context = single_op_context(ops[0].clone(), 0);
+            for op in &ops[1..] {
+                context
+                    .groups_by_aggregator
+                    .get_mut(&Address::ZERO)
+                    .unwrap()
+                    .ops_with_simulations
+                    .push(OpWithSimulation {
+                        op: op.clone(),
+                        simulation: SimulationResult::default(),
+                        sponsored_da_gas: 0,
+                        state_gas: 0,
+                        reservoir_gas: None,
+                        sponsorship_max_cost: None,
+                    });
+            }
+            context.get_bundle_computation_gas_limit(&cs) as i128
+        };
+        // An op from `sender` that, after the ops `before`, brings the bundle's computation gas
+        // without state gas to about `MAX_BUNDLE_GAS - under`
+        let op_under_cap_by = |before: &[UserOperation], sender: Address, under: i128| {
+            let computation = |op: &UserOperation| {
+                let mut ops = before.to_vec();
+                ops.push(op.clone());
+                bundle_computation(&ops)
+            };
+            // Not quite linear in the call gas limit, so step towards the target
+            let target = MAX_BUNDLE_GAS as i128 - under;
+            let mut call_gas_limit = 0;
+            for _ in 0..10 {
+                call_gas_limit = (call_gas_limit as i128 + target
+                    - computation(&op(sender, call_gas_limit)))
+                    as u128;
+            }
+            let op = op(sender, call_gas_limit);
+            (computation(&op), op)
+        };
+        let bundle_of = |ops: Vec<UserOperation>| async move {
+            mock_make_bundle_at(
+                ops.into_iter()
+                    .map(|op| MockOp {
+                        op,
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    })
+                    .collect(),
+                vec![],
+                vec![HandleOpsOut::Success],
+                vec![],
+                0,
+                0,
+                false,
+                ExpectedStorage::default(),
+                false,
+                vec![],
+                None,
+                U256::MAX,
+                None,
+                vec![],
+                EntryPointVersion::V0_6,
+                ForkActivation::Genesis,
+                0,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+
+        // Fits the cap without its state gas, not with it: bundled, with its state gas
+        let (computation, fits) =
+            op_under_cap_by(&[], EMPTY_DEPOSIT_SENDERS[0], (state_gas / 2) as i128);
+        assert!(computation <= MAX_BUNDLE_GAS as i128);
+        assert!(computation + state_gas as i128 > MAX_BUNDLE_GAS as i128);
+        let bundle = bundle_of(vec![fits.clone()]).await;
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![fits.clone()],
+                ..Default::default()
+            }]
+        );
+        let gas_limit = single_op_context(fits, state_gas).get_bundle_gas_limit(&cs);
+        assert!(gas_limit > MAX_BUNDLE_GAS);
+        assert_eq!(
+            bundle.gas_estimate,
+            math::increase_by_percent(gas_limit as u64, BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT)
+        );
+
+        // Over the cap without its state gas: skipped
+        let (computation, over) = op_under_cap_by(&[], EMPTY_DEPOSIT_SENDERS[1], -1_000);
+        assert!(computation > MAX_BUNDLE_GAS as i128);
+        let bundle = bundle_of(vec![over]).await;
+        assert!(bundle.ops_per_aggregator.is_empty(), "{bundle:?}");
+
+        // In a bundle with another op, its state gas counts. After a small funded op, below the
+        // target so that the next op is checked against the cap, an op that fits only without
+        // its state gas is skipped
+        let first = op(address(1), 100_000);
+        let before = std::slice::from_ref(&first);
+        assert!(bundle_computation(before) < TARGET_BUNDLE_GAS as i128);
+        let (computation, second) =
+            op_under_cap_by(before, EMPTY_DEPOSIT_SENDERS[0], (state_gas / 2) as i128);
+        assert!(computation <= MAX_BUNDLE_GAS as i128);
+        assert!(computation + state_gas as i128 > MAX_BUNDLE_GAS as i128);
+        let bundle = bundle_of(vec![first.clone(), second]).await;
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![first],
+                ..Default::default()
+            }]
+        );
     }
 
     #[tokio::test]
@@ -6849,7 +7170,8 @@ mod tests {
                 .return_once(move |_, _| Ok(deposit));
         }
         // Self-paying senders are read for the Glamsterdam zero-deposit term (v0.6 reads the whole
-        // deposit info); give them a deposit so the tests price only the gas schedule.
+        // deposit info); give them a deposit so the tests price only the gas schedule, except
+        // `EMPTY_DEPOSIT_SENDERS`.
         let self_paying_senders: HashSet<Address> = ops
             .iter()
             .filter(|op| op.uo.paymaster().is_none())
@@ -6858,9 +7180,13 @@ mod tests {
         entry_point
             .expect_get_deposit_info()
             .withf(move |address, _| self_paying_senders.contains(address))
-            .returning(|_, _| {
+            .returning(|address, _| {
                 Ok(DepositInfo {
-                    deposit: U256::from(1_000_000_000_000_000_000_u128),
+                    deposit: if EMPTY_DEPOSIT_SENDERS.contains(&address) {
+                        U256::ZERO
+                    } else {
+                        U256::from(1_000_000_000_000_000_000_u128)
+                    },
                     ..Default::default()
                 })
             });
@@ -7090,6 +7416,10 @@ mod tests {
 
     // UOs require PVG to pass the PVG check even when fees are 0
     const DEFAULT_PVG: u128 = 1_000_000;
+
+    /// Self-paying senders whose EntryPoint deposit is empty in `mock_make_bundle_at`
+    const EMPTY_DEPOSIT_SENDERS: [Address; 2] =
+        [Address::repeat_byte(0xD1), Address::repeat_byte(0xD2)];
     const DEFAULT_DA_PVG: u128 = 100_000;
 
     fn op_with_sender(sender: Address) -> UserOperation {
