@@ -191,7 +191,8 @@ impl<E, F> DelegationSenderTask<E, F> {
     }
 
     /// Forget the mined record for `id` if it still points at `tx_hash`, then queue the
-    /// delegation again.
+    /// delegation again. If the record points at a different transaction, the delegation was
+    /// already sent again and nothing is queued.
     fn requeue_orphaned(
         &mut self,
         auth: Eip7702Auth,
@@ -200,12 +201,13 @@ impl<E, F> DelegationSenderTask<E, F> {
         now: u64,
     ) -> DelegationId {
         let id = DelegationId::from_auth(&auth);
-        if self
-            .mined
-            .get(&id)
-            .is_some_and(|(hash, _)| *hash == tx_hash)
-        {
-            self.mined.remove(&id);
+        match self.mined.get(&id) {
+            Some((hash, _)) if *hash == tx_hash => {
+                self.mined.remove(&id);
+            }
+            // A concurrent retry already replaced the orphaned transaction.
+            Some(_) => return id,
+            None => {}
         }
         self.enqueue(auth, valid_until, now)
     }
@@ -964,15 +966,18 @@ mod tests {
     }
 
     #[test]
-    fn requeue_keeps_a_newer_mined_record() {
+    fn requeue_with_a_newer_mined_record_does_not_queue() {
         let mut task = new_task();
         let auth = make_auth(17);
         let id = DelegationId::from_auth(&auth);
         let newer = B256::with_last_byte(2);
         task.mined.insert(id.clone(), (newer, 5));
 
-        task.requeue_orphaned(auth, None, B256::with_last_byte(1), 0);
+        let returned = task.requeue_orphaned(auth, None, B256::with_last_byte(1), 0);
 
+        assert_eq!(returned, id);
         assert_eq!(task.mined.get(&id), Some(&(newer, 5)));
+        assert!(task.queue.is_empty());
+        assert!(!task.pending.contains(&id));
     }
 }
