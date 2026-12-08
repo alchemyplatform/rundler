@@ -267,26 +267,23 @@ pub(super) async fn prepare_defund_tx(
     )
     .await?;
 
+    let mut gas_limit = defund_gas_limit(chain_spec);
     let tx = TransactionRequest::default()
         .with_value(value)
         .with_chain_id(chain_spec.id)
         .with_nonce(nonce)
         .with_from(from)
         .with_to(to)
+        .with_gas_limit(gas_limit)
         .with_max_fee_per_gas(max_fee_per_gas)
         .with_max_priority_fee_per_gas(priority_fee);
 
-    let mut gas_limit = defund_gas_limit(chain_spec);
     // Fee the sender pays outside the gas limit: the L1 data fee on OP-stack chains
     let mut l1_fee_reserve = U256::ZERO;
     if chain_spec.include_da_gas_in_gas_limit
         || (reserve_l1_fee && chain_spec.da_pre_verification_gas)
     {
-        let Ok(TypedTransaction::Eip1559(typed)) = tx.clone().build_typed_tx() else {
-            bail!("failed to build EIP-1559 typed txn")
-        };
-        let mut data = vec![];
-        TxEnvelope::from(typed.into_signed(Signature::test_signature())).encode_2718(&mut data);
+        let data = signed_bytes_for_da_estimate(&tx)?;
         let extra_data_len = data.len() / 4; // overestimate
 
         let block = provider
@@ -319,9 +316,28 @@ pub(super) async fn prepare_defund_tx(
     }
 
     Ok(DefundTx {
-        tx: tx.gas_limit(gas_limit),
+        tx: tx.with_gas_limit(gas_limit),
         max_cost: U256::from(gas_limit) * U256::from(max_fee_per_gas) + l1_fee_reserve,
     })
+}
+
+/// The transaction encoded with a dummy signature, to size its DA fee. Needs every EIP-1559
+/// field, the gas limit included.
+fn signed_bytes_for_da_estimate(tx: &TransactionRequest) -> anyhow::Result<Vec<u8>> {
+    let typed = match tx.clone().build_typed_tx() {
+        Ok(TypedTransaction::Eip1559(typed)) => typed,
+        Ok(other) => bail!(
+            "expected an EIP-1559 transaction, built {:?}",
+            other.tx_type()
+        ),
+        Err(tx) => bail!(
+            "failed to build EIP-1559 typed txn, missing {:?}",
+            tx.missing_keys().err().map(|(_, missing)| missing)
+        ),
+    };
+    let mut data = vec![];
+    TxEnvelope::from(typed.into_signed(Signature::test_signature())).encode_2718(&mut data);
+    Ok(data)
 }
 
 /// Sign and send one transfer from `signer` to `to`. Returns the hash and the value sent.
@@ -444,6 +460,26 @@ mod tests {
         assert_eq!(defund_gas_limit(&chain_spec(21_000)), 50_000);
         // MegaETH
         assert_eq!(defund_gas_limit(&chain_spec(60_000)), 70_000);
+    }
+
+    #[test]
+    fn the_da_estimate_transaction_builds() {
+        let tx = TransactionRequest::default()
+            .with_value(parse_ether("0.11").unwrap())
+            .with_chain_id(11155420)
+            .with_nonce(129)
+            .with_from(Address::with_last_byte(1))
+            .with_to(Address::with_last_byte(2))
+            .with_gas_limit(50_000)
+            .with_max_fee_per_gas(2_000_000)
+            .with_max_priority_fee_per_gas(1_000);
+        assert!(!signed_bytes_for_da_estimate(&tx).unwrap().is_empty());
+
+        // Without a gas limit alloy can't build it: the bug this guards against
+        let mut no_gas = tx;
+        no_gas.gas = None;
+        let err = signed_bytes_for_da_estimate(&no_gas).unwrap_err();
+        assert!(err.to_string().contains("gas_limit"), "{err}");
     }
 
     #[test]
