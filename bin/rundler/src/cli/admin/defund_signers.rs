@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use alloy_consensus::{SignableTransaction, TxEnvelope, TypedTransaction};
 use alloy_eips::eip2718::Encodable2718;
-use alloy_network::TransactionBuilder;
+use alloy_network::{ReceiptResponse, TransactionBuilder};
 use alloy_primitives::{Address, Signature, TxHash, U256};
 use anyhow::{Context, bail};
 use clap::Args;
@@ -276,7 +276,7 @@ pub(super) async fn prepare_defund_tx(
         .with_max_fee_per_gas(max_fee_per_gas)
         .with_max_priority_fee_per_gas(priority_fee);
 
-    let mut gas_limit: u64 = 50_000;
+    let mut gas_limit = defund_gas_limit(chain_spec);
     // Fee the sender pays outside the gas limit: the L1 data fee on OP-stack chains
     let mut l1_fee_reserve = U256::ZERO;
     if chain_spec.include_da_gas_in_gas_limit
@@ -368,6 +368,14 @@ pub(super) async fn send_defund_tx(
     Ok((tx_hash, value))
 }
 
+/// Gas limit of a defunding transfer, before Arbitrum DA gas: 50,000, or the chain's
+/// intrinsic gas plus a margin where that is higher (MegaETH charges 60,000 per transaction).
+pub(super) fn defund_gas_limit(chain_spec: &ChainSpec) -> u64 {
+    const MIN_GAS_LIMIT: u64 = 50_000;
+    const MARGIN_OVER_INTRINSIC: u64 = 10_000;
+    MIN_GAS_LIMIT.max(chain_spec.transaction_intrinsic_gas() as u64 + MARGIN_OVER_INTRINSIC)
+}
+
 /// What a drain sends: the balance minus the most the transaction can cost.
 pub(super) fn drain_value(balance: U256, max_cost: U256) -> anyhow::Result<U256> {
     match balance.checked_sub(max_cost) {
@@ -380,19 +388,29 @@ pub(super) fn drain_value(balance: U256, max_cost: U256) -> anyhow::Result<U256>
     }
 }
 
-/// Wait for a defunding transaction to be mined, with the funding poll settings.
+/// Wait for a defunding transaction to be mined, with the funding poll settings. A reverted
+/// transaction is an error: it paid gas but moved nothing.
 pub(super) async fn wait_for_defund_tx(
     provider: &impl EvmProvider,
     tx_hash: TxHash,
     signer_args: &SignerArgs,
 ) -> anyhow::Result<TransactionReceipt> {
-    utils::wait_for_txn(
+    let receipt = utils::wait_for_txn(
         provider,
         tx_hash,
         signer_args.funding_txn_poll_max_retries,
         Duration::from_millis(signer_args.funding_txn_poll_interval_ms),
     )
-    .await
+    .await?;
+    ensure_succeeded(tx_hash, receipt.status())?;
+    Ok(receipt)
+}
+
+fn ensure_succeeded(tx_hash: TxHash, status: bool) -> anyhow::Result<()> {
+    if !status {
+        bail!("transaction {tx_hash} was mined but reverted: it paid gas and moved nothing");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -415,5 +433,23 @@ mod tests {
             "{err}"
         );
         assert!(drain_value(U256::ZERO, ether("0.0001")).is_err());
+    }
+
+    #[test]
+    fn gas_limit_covers_the_chain_intrinsic_gas() {
+        let chain_spec = |intrinsic| ChainSpec {
+            transaction_intrinsic_gas: intrinsic,
+            ..Default::default()
+        };
+        assert_eq!(defund_gas_limit(&chain_spec(21_000)), 50_000);
+        // MegaETH
+        assert_eq!(defund_gas_limit(&chain_spec(60_000)), 70_000);
+    }
+
+    #[test]
+    fn a_reverted_transaction_is_an_error() {
+        ensure_succeeded(TxHash::ZERO, true).unwrap();
+        let err = ensure_succeeded(TxHash::ZERO, false).unwrap_err();
+        assert!(err.to_string().contains("mined but reverted"), "{err}");
     }
 }
