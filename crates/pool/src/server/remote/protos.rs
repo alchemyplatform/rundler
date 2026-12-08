@@ -247,7 +247,7 @@ impl TryUoFromProto<UserOperation> for UserOperationVariant {
     ) -> Result<Self, ConversionError> {
         let op = op
             .uo
-            .expect("User operation should contain user operation oneof");
+            .ok_or_else(|| anyhow::anyhow!("User operation should contain user operation oneof"))?;
 
         match op {
             user_operation::Uo::V06(op) => Ok(UserOperationVariant::V0_6(
@@ -279,14 +279,23 @@ impl TryFrom<&EntityUpdate> for RundlerEntityUpdate {
     type Error = anyhow::Error;
 
     fn try_from(entity_update: &EntityUpdate) -> Result<Self, Self::Error> {
-        let entity = (&(entity_update
+        let entity: RundlerEntity = (&(entity_update
             .entity
             .clone()
             .context(MISSING_ENTITY_ERR_STR)?))
             .try_into()?;
-        let update_type = RundlerEntityUpdateType::try_from(entity_update.update_type)
-            .map_err(|_| ConversionError::InvalidEnumValue(entity_update.update_type))?;
+        let update_type = EntityUpdateType::try_from(entity_update.update_type)
+            .map_err(|_| ConversionError::InvalidEnumValue(entity_update.update_type))?
+            .try_into()?;
         let value = Some(entity_update.value).filter(|&v| v != 0);
+        if update_type == RundlerEntityUpdateType::PaymasterOpsSeenDecrement {
+            if !entity.is_paymaster() {
+                anyhow::bail!("PaymasterOpsSeenDecrement requires a paymaster entity");
+            }
+            if value.is_none() {
+                anyhow::bail!("PaymasterOpsSeenDecrement requires a non-zero value");
+            }
+        }
         Ok(RundlerEntityUpdate {
             entity,
             update_type,
@@ -339,6 +348,21 @@ impl From<&RundlerEntity> for Entity {
         Entity {
             kind: EntityType::from(entity.kind).into(),
             address: entity.address.to_proto_bytes(),
+        }
+    }
+}
+
+impl TryFrom<EntityUpdateType> for RundlerEntityUpdateType {
+    type Error = ConversionError;
+
+    fn try_from(update_type: EntityUpdateType) -> Result<Self, Self::Error> {
+        match update_type {
+            EntityUpdateType::Unspecified => {
+                Err(ConversionError::InvalidEnumValue(update_type as i32))
+            }
+            EntityUpdateType::UnstakedInvalidation => Ok(Self::UnstakedInvalidation),
+            EntityUpdateType::StakedInvalidation => Ok(Self::StakedInvalidation),
+            EntityUpdateType::PaymasterOpsSeenDecrement => Ok(Self::PaymasterOpsSeenDecrement),
         }
     }
 }
@@ -893,8 +917,10 @@ mod tests {
     use alloy_primitives::{Address, B256, U256};
 
     use super::{
-        MempoolOp, NewHead, PoolNewHead, PoolOperationSummary, RundlerPoolOperationSummary,
-        TryUoFromProto,
+        ChainSpec, Entity, EntityType, EntityUpdate, EntityUpdateType, MempoolOp, NewHead,
+        PoolNewHead, PoolOperationSummary, RundlerEntity, RundlerEntityUpdate,
+        RundlerEntityUpdateType, RundlerPoolOperationSummary, TryUoFromProto, UserOperation,
+        UserOperationVariant,
     };
 
     /// `R` survives the trip to a remote builder: a reservoir-mode op stays one.
@@ -946,6 +972,17 @@ mod tests {
         }
     }
 
+    fn entity_update(kind: EntityType, value: u64) -> EntityUpdate {
+        EntityUpdate {
+            entity: Some(Entity {
+                kind: kind as i32,
+                address: Address::from([4u8; 20]).to_vec(),
+            }),
+            update_type: EntityUpdateType::PaymasterOpsSeenDecrement as i32,
+            value,
+        }
+    }
+
     #[test]
     fn new_head_roundtrip_preserves_timestamp() {
         for block_timestamp in [Some(1791294816), None] {
@@ -959,6 +996,60 @@ mod tests {
             assert_eq!(decoded.block_timestamp, block_timestamp);
             assert_eq!(decoded.block_number, 7);
         }
+    }
+
+    #[test]
+    fn paymaster_decrement_conversion_accepts_paymaster_with_value() {
+        let update =
+            RundlerEntityUpdate::try_from(&entity_update(EntityType::Paymaster, 1)).unwrap();
+        assert_eq!(
+            update.update_type,
+            RundlerEntityUpdateType::PaymasterOpsSeenDecrement
+        );
+        assert_eq!(update.value, Some(1));
+    }
+
+    #[test]
+    fn entity_update_type_roundtrips_through_proto() {
+        for update_type in [
+            RundlerEntityUpdateType::UnstakedInvalidation,
+            RundlerEntityUpdateType::StakedInvalidation,
+            RundlerEntityUpdateType::PaymasterOpsSeenDecrement,
+        ] {
+            let proto = EntityUpdate::from(&RundlerEntityUpdate {
+                entity: RundlerEntity::paymaster(Address::from([4u8; 20])),
+                update_type,
+                value: Some(1),
+            });
+            let decoded = RundlerEntityUpdate::try_from(&proto).unwrap();
+            assert_eq!(decoded.update_type, update_type);
+        }
+    }
+
+    #[test]
+    fn unspecified_entity_update_type_is_rejected() {
+        let mut update = entity_update(EntityType::Paymaster, 1);
+        update.update_type = EntityUpdateType::Unspecified as i32;
+        assert!(RundlerEntityUpdate::try_from(&update).is_err());
+    }
+
+    #[test]
+    fn paymaster_decrement_conversion_rejects_zero_value() {
+        assert!(RundlerEntityUpdate::try_from(&entity_update(EntityType::Paymaster, 0)).is_err());
+    }
+
+    #[test]
+    fn paymaster_decrement_conversion_rejects_non_paymaster() {
+        assert!(RundlerEntityUpdate::try_from(&entity_update(EntityType::Account, 1)).is_err());
+    }
+
+    #[test]
+    fn user_operation_without_oneof_is_rejected() {
+        let res = UserOperationVariant::try_uo_from_proto(
+            UserOperation { uo: None },
+            &ChainSpec::default(),
+        );
+        assert!(res.is_err());
     }
 
     #[test]

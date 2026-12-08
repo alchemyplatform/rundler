@@ -203,10 +203,11 @@ async fn funding_task_inner<P: EvmProvider>(
         tracing::warn!(
             "Not enough funding balance. Funding balance: {funding_balance}, total to fund: {total}. Partial funding will be attempted."
         );
-        while total_with_gas > funding_balance && !to_fund.is_empty() {
-            let (_, amount) = to_fund.pop().unwrap();
-            total_with_gas -=
-                amount + U256::from(estimated_gas_per_call) * U256::from(max_fee_per_gas);
+        let gas_cost_per_call = U256::from(estimated_gas_per_call) * U256::from(max_fee_per_gas);
+        while total_with_gas > funding_balance
+            && let Some((_, amount)) = to_fund.pop()
+        {
+            total_with_gas = deduct_call(total_with_gas, amount, gas_cost_per_call);
             total -= amount;
             total_to_fund -= 1;
         }
@@ -320,6 +321,12 @@ fn calculate_calldata_gas(data: &[u8], chain_spec: &ChainSpec) -> u64 {
         .sum()
 }
 
+/// Removes one call's amount and estimated gas cost from the running total.
+/// The per-call gas cost is an overestimate, so the result is clamped at zero.
+fn deduct_call(total_with_gas: U256, amount: U256, gas_cost_per_call: U256) -> U256 {
+    total_with_gas.saturating_sub(amount.saturating_add(gas_cost_per_call))
+}
+
 /// Calculate the gas limit for a funding transaction (excluding DA gas)
 fn calculate_funding_gas_limit(to_fund: &[(Address, U256)], chain_spec: &ChainSpec) -> u64 {
     let intrinsic_gas = chain_spec.transaction_intrinsic_gas() as u64;
@@ -421,6 +428,18 @@ mod tests {
     use super::*;
 
     const MOCK_MULTICALL3_CODE: Bytes = bytes!("FFFF");
+
+    #[test]
+    fn deduct_call_does_not_wrap_when_gas_estimate_exceeds_remaining() {
+        let remaining = deduct_call(U256::from(100), U256::from(90), U256::from(50));
+        assert_eq!(remaining, U256::ZERO);
+    }
+
+    #[test]
+    fn deduct_call_subtracts_amount_and_gas() {
+        let remaining = deduct_call(U256::from(1000), U256::from(90), U256::from(50));
+        assert_eq!(remaining, U256::from(860));
+    }
 
     #[tokio::test]
     async fn test_funding_one() {

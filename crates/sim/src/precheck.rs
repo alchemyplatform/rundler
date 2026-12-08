@@ -697,7 +697,7 @@ where
 
         // pending transaction count check, if enabled
         if let Some(pending_transaction_count) = authority_data.pending_transaction_count
-            && pending_transaction_count - authority_data.latest_transaction_count > 1
+            && pending_transaction_count.saturating_sub(authority_data.latest_transaction_count) > 1
         {
             violations.push(
                 PrecheckViolation::Eip7702SenderPendingTransactionCountTooHigh(
@@ -2630,6 +2630,23 @@ mod tests {
             let res = prechecker.check_eip7702_init(
                 &op,
                 &get_authority_data(5, Some(6)),
+                &UserOperationPermissions::default(),
+            );
+
+            assert!(res.is_empty());
+        }
+
+        #[tokio::test]
+        async fn test_check_eip7702_pending_tx_count_below_latest() {
+            let (cs, prechecker) = create_base_config_v07();
+
+            let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
+                .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 5).await)
+                .build();
+
+            let res = prechecker.check_eip7702_init(
+                &op,
+                &get_authority_data(5, Some(3)),
                 &UserOperationPermissions::default(),
             );
 
