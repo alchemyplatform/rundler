@@ -96,26 +96,44 @@ pub(super) async fn fund_mapped_signers(
         return Ok(());
     }
 
+    // A group whose funding fails stops the run: its funder task may still be retrying, and
+    // exiting ends it. The groups after it are listed as skipped.
+    let groups = plan
+        .groups
+        .iter()
+        .filter(|g| g.keys > 0)
+        .collect::<Vec<_>>();
     let mut failed = 0;
+    let mut stopped_by = None;
     let mut funded_groups = Vec::new();
-    for group in plan.groups.iter().filter(|g| g.keys > 0) {
+    for group in &groups {
+        let funding_group = group.funding_key.group;
+        if let Some(failed_group) = stopped_by {
+            out.write(&render_skipped(
+                funding_group,
+                &plan.rows_to_fund(funding_group),
+                failed_group,
+                ctx.json,
+            ))?;
+            continue;
+        }
         let result = if group.shortfall > U256::ZERO {
+            // Nothing was sent and no funder runs: go on with the next group
             Err(anyhow::anyhow!(
                 "funding key {} has {}, needs {} for {} keys; top it up first. Nothing was sent for group {}",
                 group.funding_key.address,
                 mapped::eth(group.funding_balance),
                 mapped::eth(group.total),
                 group.keys,
-                group.funding_key.group
+                funding_group
             ))
         } else {
             let to_fund = plan
-                .rows
-                .iter()
-                .filter(|r| r.key.group == group.funding_key.group && r.amount > U256::ZERO)
+                .rows_to_fund(funding_group)
+                .into_iter()
                 .map(|r| &r.key)
                 .collect::<Vec<_>>();
-            fund_group(
+            let result = fund_group(
                 &to_fund,
                 &group.funding_key,
                 funding_settings.clone(),
@@ -123,14 +141,22 @@ pub(super) async fn fund_mapped_signers(
                 &providers,
                 &task_spawner,
             )
-            .await
+            .await;
+            if result.is_err() {
+                stopped_by = Some(funding_group);
+            }
+            result.map_err(|error| {
+                anyhow::anyhow!(
+                    "{error:#}. Stopping here, later groups are skipped. A funding transaction already sent may still land, so check the balances with list-signers"
+                )
+            })
         };
         if result.is_err() {
             failed += 1;
         } else {
-            funded_groups.push(group.funding_key.group);
+            funded_groups.push(funding_group);
         }
-        out.write(&render_result(group.funding_key.group, &result, ctx.json))?;
+        out.write(&render_result(funding_group, &result, ctx.json))?;
     }
 
     if !funded_groups.is_empty() {
@@ -154,10 +180,14 @@ pub(super) async fn fund_mapped_signers(
     }
 
     if failed > 0 {
-        bail!(
-            "funding failed for {failed} of {} groups",
-            plan.groups.iter().filter(|g| g.keys > 0).count()
-        );
+        let skipped = groups.len() - failed - funded_groups.len();
+        if skipped > 0 {
+            bail!(
+                "funding failed for {failed} of {} groups, {skipped} skipped",
+                groups.len()
+            );
+        }
+        bail!("funding failed for {failed} of {} groups", groups.len());
     }
     Ok(())
 }
@@ -361,6 +391,14 @@ pub(super) fn build_plan(
 }
 
 impl FundPlan {
+    /// The rows of `group` with something to fund.
+    fn rows_to_fund(&self, group: FundingGroup) -> Vec<&FundRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.key.group == group && r.amount > U256::ZERO)
+            .collect()
+    }
+
     fn render(&self, json: bool, broadcast: bool) -> String {
         if json {
             self.render_json_lines(broadcast)
@@ -512,6 +550,56 @@ fn render_result(group: FundingGroup, result: &anyhow::Result<()>, json: bool) -
         Ok(()) => format!("Group {group}: funded\n"),
         Err(error) => format!("Group {group}: error: {error:#}\n"),
     }
+}
+
+/// A group not funded because an earlier group failed, with the transfers it would have sent.
+fn render_skipped(
+    group: FundingGroup,
+    rows: &[&FundRow],
+    failed_group: FundingGroup,
+    json: bool,
+) -> String {
+    let total = rows.iter().fold(U256::ZERO, |sum, r| sum + r.amount);
+    if json {
+        let mut result = mapped::object(json!({
+            "record": "fundResult",
+            "group": group.to_string(),
+            "status": "skipped",
+            "failedGroup": failed_group.to_string(),
+            "keys": rows.len(),
+        }));
+        mapped::insert_amount(&mut result, "total", total);
+        let mut records = vec![result];
+        for r in rows {
+            let mut record = mapped::object(json!({
+                "record": "fundSkipped",
+                "entryPoint": mapping::entry_point_name(r.key.entry_point),
+                "group": r.key.group.to_string(),
+                "position": r.key.position,
+                "address": r.key.address.to_string(),
+            }));
+            mapped::insert_amount(&mut record, "amount", r.amount);
+            records.push(record);
+        }
+        return mapped::json_lines(records);
+    }
+    let table_rows = rows
+        .iter()
+        .map(|r| {
+            vec![
+                mapping::entry_point_name(r.key.entry_point).to_string(),
+                r.key.position.to_string(),
+                r.key.address.to_string(),
+                mapped::eth(r.amount),
+            ]
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "Group {group}: skipped because group {failed_group} failed. Not sent: {} to {} keys\n{}",
+        mapped::eth(total),
+        rows.len(),
+        mapped::table(&["ENTRY POINT", "POS", "ADDRESS", "AMOUNT"], &table_rows)
+    )
 }
 
 /// Balances after funding, read at "latest".
@@ -721,5 +809,56 @@ Total: 0.1 for 1 keys. Funding key b is short by 0.05: top it up first.
         assert_eq!(result["record"], "fundResult");
         assert_eq!(result["status"], "error");
         assert_eq!(result["error"], "boom");
+    }
+
+    #[test]
+    fn skipped_groups_list_the_transfers_not_sent() {
+        let keys = keys();
+        let selected = select_to_fund(&keys, &[FundingGroup::C], &[]).unwrap();
+        let funding = funding(&[FundingGroup::C]);
+        let balances = HashMap::from([
+            (funding[0].address, ether("2")),
+            // Already at fund_to: nothing to send, so not listed
+            (selected[0].address, ether("0.1")),
+        ]);
+        let plan = build_plan(&selected, &balances, ether("0.05"), ether("0.1"), &funding);
+        let rows = plan.rows_to_fund(FundingGroup::C);
+        assert_eq!(rows.len(), selected.len() - 1);
+
+        let text = render_skipped(FundingGroup::C, &rows, FundingGroup::B, false);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            format!(
+                "Group c: skipped because group b failed. Not sent: {} to {} keys",
+                mapped::eth(ether("0.1") * U256::from(rows.len())),
+                rows.len()
+            )
+        );
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("ENTRY POINT  POS  ADDRESS")
+        );
+        for (line, row) in lines.zip(&rows) {
+            assert!(line.contains(&row.key.address.to_string()), "{line}");
+            assert!(line.ends_with("0.1"), "{line}");
+        }
+        assert!(!text.contains(&selected[0].address.to_string()), "{text}");
+
+        let records = render_skipped(FundingGroup::C, &rows, FundingGroup::B, true)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 1 + rows.len());
+        assert_eq!(records[0]["record"], "fundResult");
+        assert_eq!(records[0]["status"], "skipped");
+        assert_eq!(records[0]["failedGroup"], "b");
+        assert_eq!(records[0]["keys"], rows.len());
+        assert_eq!(records[1]["record"], "fundSkipped");
+        assert_eq!(records[1]["group"], "c");
+        assert_eq!(records[1]["amount"], "0.1");
+        assert_eq!(records[1]["address"], rows[0].key.address.to_string());
     }
 }
