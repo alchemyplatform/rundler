@@ -15,7 +15,6 @@
 //! checking the mapping config, each key's position, the funding keys, and output helpers.
 
 use std::{
-    collections::HashSet,
     fmt::Write,
     io::{self, ErrorKind},
 };
@@ -213,29 +212,47 @@ pub(super) fn json_lines(records: Vec<Map<String, Value>>) -> String {
         .collect()
 }
 
-/// Every key to be signed for or funded must resolve, through KMS, to the address in the
-/// mapping. Otherwise the mapping is wrong for this key and nothing is sent.
+/// Every key to be signed for or funded must resolve, through KMS, to its own address in the
+/// mapping. Otherwise the mapping is wrong for this key and nothing is sent. Reads each key's
+/// address from its KMS public key (`kms:GetPublicKey`); run it before creating signers.
+pub(super) async fn check_kms_addresses(keys: &[&MappedKey], chain_id: u64) -> anyhow::Result<()> {
+    let kms_addresses = rundler_signer::kms_key_addresses(
+        keys.iter().map(|k| k.kms_key_id.clone()).collect(),
+        chain_id,
+    )
+    .await
+    .context("should read the keys' addresses from KMS")?;
+    check_addresses(keys, &kms_addresses)
+}
+
+/// Compares key by key: `kms_addresses[i]` is the address the KMS key of `keys[i]` resolves
+/// to. Two keys with swapped addresses in the mapping fail, as they do at node startup.
 pub(super) fn check_addresses(
     keys: &[&MappedKey],
     kms_addresses: &[Address],
 ) -> anyhow::Result<()> {
-    let kms = kms_addresses.iter().copied().collect::<HashSet<_>>();
-    let mapped = keys.iter().map(|k| k.address).collect::<HashSet<_>>();
-    let missing = keys
-        .iter()
-        .filter(|k| !kms.contains(&k.address))
-        .map(|k| format!("{} ({})", k.address, k.kms_key_id))
-        .collect::<Vec<_>>();
-    let unexpected = kms_addresses
-        .iter()
-        .filter(|a| !mapped.contains(*a))
-        .map(Address::to_string)
-        .collect::<Vec<_>>();
-    if !missing.is_empty() || !unexpected.is_empty() {
+    if keys.len() != kms_addresses.len() {
         bail!(
-            "KMS keys don't match the signer mapping, nothing was sent. Mapped addresses without a matching KMS key: [{}]. KMS addresses not in the mapping: [{}]",
-            missing.join(", "),
-            unexpected.join(", ")
+            "KMS returned {} addresses for {} keys, nothing was sent",
+            kms_addresses.len(),
+            keys.len()
+        );
+    }
+    let mismatched = keys
+        .iter()
+        .zip(kms_addresses)
+        .filter(|(key, kms)| key.address != **kms)
+        .map(|(key, kms)| {
+            format!(
+                "{} resolves to {kms}, the mapping says {}",
+                key.kms_key_id, key.address
+            )
+        })
+        .collect::<Vec<_>>();
+    if !mismatched.is_empty() {
+        bail!(
+            "KMS keys don't match the signer mapping, nothing was sent: [{}]",
+            mismatched.join("; ")
         );
     }
     Ok(())

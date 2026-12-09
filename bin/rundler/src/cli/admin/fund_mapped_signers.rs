@@ -174,6 +174,7 @@ async fn fund_group<P: Providers + 'static>(
 ) -> anyhow::Result<()> {
     let fund_below = funding_settings.fund_below_balance;
     let poll_interval = funding_settings.poll_interval;
+    mapped::check_kms_addresses(to_fund, chain_spec.id).await?;
     let scheme = SigningScheme::KmsFunding {
         subkeys_by_key_id: HashMap::from([(
             funding_key.kms_key_id.clone(),
@@ -195,7 +196,6 @@ async fn fund_group<P: Providers + 'static>(
     )
     .await
     .context("should create the funding key and the KMS signers to fund")?;
-    mapped::check_addresses(to_fund, &signer_manager.addresses())?;
 
     // Wakes the funder, which reads the balances itself and funds the keys below fund_below.
     // With auto_fund off the signer statuses never say "needs funding", so

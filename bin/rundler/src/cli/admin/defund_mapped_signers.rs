@@ -124,6 +124,11 @@ pub(super) async fn defund_mapped_signers(
         return Ok(());
     }
 
+    mapped::check_kms_addresses(
+        &to_send.iter().map(|r| &r.key).collect::<Vec<_>>(),
+        chain_spec.id,
+    )
+    .await?;
     let scheme = SigningScheme::AwsKms {
         key_ids: to_send.iter().map(|r| r.key.kms_key_id.clone()).collect(),
     };
@@ -137,10 +142,6 @@ pub(super) async fn defund_mapped_signers(
     )
     .await
     .context("should create KMS signers for the selected keys")?;
-    mapped::check_addresses(
-        &to_send.iter().map(|r| &r.key).collect::<Vec<_>>(),
-        &signer_manager.addresses(),
-    )?;
 
     let da_gas_oracle = providers.da_gas_oracle();
     let signer_args = &args.signer_args;
@@ -1048,17 +1049,38 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
     }
 
     #[test]
-    fn address_check_needs_an_exact_match() {
+    fn address_check_compares_each_key() {
         let keys = keys();
         let rows = keys[..2].iter().collect::<Vec<_>>();
 
-        mapped::check_addresses(&rows, &[keys[1].address, keys[0].address]).unwrap();
+        mapped::check_addresses(&rows, &[keys[0].address, keys[1].address]).unwrap();
+
+        // Swapped: the same set of addresses, but each key resolves to the other's
+        let err = mapped::check_addresses(&rows, &[keys[1].address, keys[0].address]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!(
+                "{} resolves to {}, the mapping says {}",
+                keys[0].kms_key_id, keys[1].address, keys[0].address
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains(&keys[1].kms_key_id), "{msg}");
 
         let wrong = Address::with_last_byte(0x99);
         let err = mapped::check_addresses(&rows, &[keys[0].address, wrong]).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains(&keys[1].address.to_string()), "{msg}");
-        assert!(msg.contains(&wrong.to_string()), "{msg}");
+        assert!(
+            msg.contains(&format!(
+                "{} resolves to {wrong}, the mapping says {}",
+                keys[1].kms_key_id, keys[1].address
+            )),
+            "{msg}"
+        );
+        assert!(!msg.contains(&keys[0].kms_key_id), "{msg}");
+
+        let err = mapped::check_addresses(&rows, &[keys[0].address]).unwrap_err();
+        assert!(err.to_string().contains("1 addresses for 2 keys"), "{err}");
     }
 
     #[test]
