@@ -16,7 +16,7 @@ use std::{fmt::Display, sync::Arc};
 use alloy_primitives::{Address, B256, U256};
 use rundler_provider::TransactionRequest;
 use rundler_sim::SimulationError;
-use rundler_types::{GasFees, ValidTimeRange};
+use rundler_types::{GasFees, Timestamp, ValidTimeRange};
 use rundler_utils::strs;
 
 /// Builder event
@@ -199,6 +199,13 @@ pub enum SkipReason {
     TransactionSizeLimit,
     /// UO uses an unsupported aggregator
     UnsupportedAggregator(Address),
+    /// Operation only becomes valid after the timestamp of the block the bundle is built on
+    NotValidAtBlockTimestamp {
+        /// Time from which the operation is valid
+        valid_after: Timestamp,
+        /// Timestamp of the block the bundle is built on
+        block_timestamp: Timestamp,
+    },
     /// UO is in reservoir mode (bundled alone above the 2^24 transaction gas cap), but was
     /// offered alongside other ops
     ReservoirMode,
