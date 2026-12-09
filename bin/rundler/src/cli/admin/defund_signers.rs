@@ -178,16 +178,20 @@ pub(super) async fn defund_signers(
     }
 
     let results = futures::future::join_all(tasks).await;
+    let sent = results.len();
+    let mut failed = 0;
     for result in results {
-        match result {
-            Ok(_) => {}
-            Err(e) => {
-                println!("Error defunding signer: {e}");
-            }
+        if let Err(e) = result {
+            failed += 1;
+            println!("Error defunding signer: {e}");
         }
     }
 
-    println!("Defunding complete");
+    if failed == 0 {
+        println!("Defunding complete");
+    } else {
+        println!("Defunding finished: {failed} of {sent} transfers failed");
+    }
 
     let new_balances = providers
         .evm()
@@ -198,6 +202,11 @@ pub(super) async fn defund_signers(
         println!("Signer: {address:?} Balance: {balance}");
     }
 
+    // After the balances, so a script still sees them, but it must not record a failed
+    // transfer as done
+    if failed > 0 {
+        bail!("{failed} of {sent} defunding transfers failed");
+    }
     Ok(())
 }
 
