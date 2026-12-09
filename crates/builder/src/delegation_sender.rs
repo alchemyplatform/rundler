@@ -212,6 +212,19 @@ impl<E, F> DelegationSenderTask<E, F> {
         self.enqueue(auth, valid_until, now)
     }
 
+    /// Current status of `id`. Expired queue entries are dropped first so they are not
+    /// reported as pending.
+    fn status(&mut self, id: &DelegationId, now: u64) -> DelegationStatus {
+        self.drop_expired(now);
+        if self.pending.contains(id) {
+            DelegationStatus::Pending
+        } else if let Some(&(tx_hash, _)) = self.mined.get(id) {
+            DelegationStatus::Mined { tx_hash }
+        } else {
+            DelegationStatus::Unknown
+        }
+    }
+
     /// Drop delegations whose `valid_until` deadline is strictly before `now`.
     ///
     /// Removed entries are also purged from `pending` so their status returns
@@ -406,14 +419,7 @@ where
                         }
 
                         DelegationSenderAction::GetStatus { id, responder } => {
-                            let status = if self.pending.contains(&id) {
-                                DelegationStatus::Pending
-                            } else if let Some(&(tx_hash, _)) = self.mined.get(&id) {
-                                DelegationStatus::Mined { tx_hash }
-                            } else {
-                                DelegationStatus::Unknown
-                            };
-                            let _ = responder.send(status);
+                            let _ = responder.send(self.status(&id, now_secs()));
                         }
                     }
                 }
@@ -979,5 +985,16 @@ mod tests {
         assert_eq!(task.mined.get(&id), Some(&(newer, 5)));
         assert!(task.queue.is_empty());
         assert!(!task.pending.contains(&id));
+    }
+
+    #[test]
+    fn expired_queued_entry_is_not_reported_pending() {
+        let mut task = new_task();
+        let auth = make_auth(18);
+        let id = task.enqueue(auth, Some(100), 50);
+
+        assert_eq!(task.status(&id, 60), DelegationStatus::Pending);
+        assert_eq!(task.status(&id, 200), DelegationStatus::Unknown);
+        assert!(task.queue.is_empty());
     }
 }
