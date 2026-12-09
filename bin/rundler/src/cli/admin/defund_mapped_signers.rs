@@ -468,6 +468,7 @@ impl Plan {
                     mapping::entry_point_name(r.key.entry_point).to_string(),
                     r.key.group.to_string(),
                     r.key.position.to_string(),
+                    mapped::yes_no(r.key.selected),
                     r.key.address.to_string(),
                     r.key.kms_key_id.clone(),
                     mapped::eth(r.balance),
@@ -485,6 +486,7 @@ impl Plan {
                 "ENTRY POINT",
                 "GROUP",
                 "POS",
+                "SELECTED",
                 "ADDRESS",
                 "KMS KEY ID",
                 "BALANCE",
@@ -541,6 +543,7 @@ impl Plan {
                 "entryPoint": mapping::entry_point_name(r.key.entry_point),
                 "group": r.key.group.to_string(),
                 "position": r.key.position,
+                "selected": r.key.selected,
                 "address": r.key.address.to_string(),
                 "kmsKeyId": r.key.kms_key_id,
             }));
@@ -898,9 +901,9 @@ mod tests {
         let expected = format!(
             "\
 Defund plan (dry run; pass --broadcast to send). fund_to 0.1
-ENTRY POINT  GROUP  POS  ADDRESS                                     KMS KEY ID                            BALANCE  DEFUND  TO
-v0.9         a      0    {}  {}  0.11     0.01    0x00000000000000000000000000000000000000F0 (funding a)
-v0.9         a      1    {}  {}  0.1      0.0     nothing to defund
+ENTRY POINT  GROUP  POS  SELECTED  ADDRESS                                     KMS KEY ID                            BALANCE  DEFUND  TO
+v0.9         a      0    yes       {}  {}  0.11     0.01    0x00000000000000000000000000000000000000F0 (funding a)
+v0.9         a      1    no        {}  {}  0.1      0.0     nothing to defund
 Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
 ",
             v09_a[0].address, v09_a[0].kms_key_id, v09_a[1].address, v09_a[1].kms_key_id
@@ -948,6 +951,10 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         assert_eq!(records[0]["fundTo"], "0.1");
         assert_eq!(records[0]["drain"], false);
         assert_eq!(records[1]["record"], "defundPlan");
+        assert_eq!(records[1]["position"], 0);
+        assert_eq!(records[1]["selected"], true);
+        assert_eq!(records[2]["position"], 1);
+        assert_eq!(records[2]["selected"], false);
         assert_eq!(records[1]["amount"], "0.05");
         assert_eq!(records[1]["amountWei"], "50000000000000000");
         assert_eq!(records[1]["toFundingGroup"], "a");

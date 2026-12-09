@@ -319,10 +319,6 @@ fn counts_string(counts: &[(EntryPointVersion, usize)]) -> String {
         .join(",")
 }
 
-fn yes_no(value: bool) -> String {
-    if value { "yes" } else { "no" }.to_string()
-}
-
 pub(super) fn render_text(report: &Report) -> String {
     let config = &report.config;
     let has_thresholds = config.thresholds.is_some();
@@ -428,7 +424,7 @@ pub(super) fn render_text(report: &Report) -> String {
                     mapping::entry_point_name(s.entry_point).to_string(),
                     s.group.to_string(),
                     s.position.to_string(),
-                    yes_no(s.selected),
+                    mapped::yes_no(s.selected),
                     s.address.to_string(),
                     s.kms_key_id.clone(),
                     s.nonce.to_string(),

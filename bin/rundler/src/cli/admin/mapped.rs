@@ -171,6 +171,10 @@ pub(super) fn eth(amount: U256) -> String {
     }
 }
 
+pub(super) fn yes_no(value: bool) -> String {
+    if value { "yes" } else { "no" }.to_string()
+}
+
 /// Left-aligned columns separated by two spaces, without trailing whitespace.
 pub(super) fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
     let mut widths = headers.iter().map(|h| h.len()).collect::<Vec<_>>();
