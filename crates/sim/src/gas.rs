@@ -40,6 +40,17 @@ pub fn reservoir_threshold<UO: UserOperation>(
         .saturating_add(1)
 }
 
+/// Whether an op whose paymaster returns a postOp context can run in reservoir mode on entry
+/// point `version`. Not on v0.6, where a postOp that runs out of gas aborts the whole bundle
+/// (later versions fail only the op). In reservoir mode, the op's call can use up the reservoir
+/// that postOp's state draws on, by creating more state onchain than in simulation, which leaves
+/// postOp to pay for its state out of the verification gas limit.
+///
+/// Estimation, admission and the builder all apply this rule.
+pub fn reservoir_mode_supports_post_op(version: EntryPointVersion) -> bool {
+    version != EntryPointVersion::V0_6
+}
+
 /// Estimates only the DA gas portion for the given user operation
 ///
 /// `random_op` is either the user operation submitted via `sendUserOperation`

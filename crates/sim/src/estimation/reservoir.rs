@@ -1193,9 +1193,11 @@ pub(super) mod test_utils {
         post_op_gas_limit: u128,
         held_back_gas: u128,
     ) -> ProviderResult<(TransactionRequest, StateOverride)> {
+        // The entry point's AA95 check, on the gas it sees: `gasleft()` leaves out the reservoir
+        let visible_gas = u128::from(gas.min(TX_MAX_GAS_LIMIT));
         assert!(
-            u128::from(gas) * 63 * 63 / (64 * 64) > held_back_gas + call_gas_limit,
-            "gas {gas}"
+            visible_gas * 63 * 63 / (64 * 64) > held_back_gas + call_gas_limit,
+            "gas {gas}: the entry point would revert with AA95"
         );
         assert!(
             target.is_zero() || target_call_data != (probeCall {}).abi_encode(),
