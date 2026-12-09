@@ -147,6 +147,7 @@ pub(super) async fn defund_mapped_signers(
     let results = futures::future::join_all(to_send.iter().map(|row| async {
         let address = row.key.address;
         let result = async {
+            check_no_pending_tx(evm, address).await?;
             let signer = signer_manager
                 .lease_signer_by_address(&address)
                 .context("should lease the key's signer")?;
@@ -215,6 +216,29 @@ pub(super) async fn defund_mapped_signers(
         bail!(
             "{failed} of {} defunding transactions failed",
             to_send.len()
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a key with a transaction waiting in the mempool. The key is in use, most likely by
+/// a node, and the defunding transfer would take the same nonce: it would replace that
+/// transaction or be rejected. Checked just before signing; a node can still send right
+/// after, so this narrows the race but doesn't close it.
+async fn check_no_pending_tx(evm: &impl EvmProvider, address: Address) -> anyhow::Result<()> {
+    let (latest, pending) = tokio::try_join!(
+        evm.get_transaction_count(address, None),
+        evm.get_pending_transaction_count(address),
+    )
+    .context("should read the key's latest and pending nonces")?;
+    ensure_no_pending_tx(latest, pending)
+}
+
+fn ensure_no_pending_tx(latest: u64, pending: u64) -> anyhow::Result<()> {
+    if pending > latest {
+        bail!(
+            "skipped, nothing was sent: the key has {} pending transaction(s) (nonce {latest}, pending nonce {pending}), so something, most likely a node, is sending with it",
+            pending - latest
         );
     }
     Ok(())
@@ -979,6 +1003,19 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let event: Value = serde_json::from_str(event.trim()).unwrap();
         assert_eq!(event["record"], "defundTx");
         assert_eq!(event["status"], "error");
+    }
+
+    #[test]
+    fn a_key_with_a_pending_transaction_is_skipped() {
+        ensure_no_pending_tx(7, 7).unwrap();
+        // A lagging node can report a pending nonce behind the latest one
+        ensure_no_pending_tx(7, 6).unwrap();
+        let err = ensure_no_pending_tx(7, 9).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("2 pending transaction(s) (nonce 7, pending nonce 9)"),
+            "{err}"
+        );
     }
 
     #[test]
