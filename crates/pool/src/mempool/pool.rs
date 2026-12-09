@@ -37,7 +37,7 @@ use rundler_types::{
 };
 use rundler_utils::{emit::WithEntryPoint, math};
 use tokio::sync::broadcast;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{MempoolResult, PoolConfig, entity_tracker::EntityCounter, size::SizeTracker};
 use crate::{
@@ -99,6 +99,9 @@ pub(crate) struct PoolInner<D> {
     by_id: HashMap<UserOperationId, Arc<OrderedPoolOperation>>,
     /// Best operations, sorted by gas price
     best: BTreeSet<Arc<OrderedPoolOperation>>,
+    /// Operations that are not eligible for bundling, same ordering as `best`.
+    /// Evicted before `best` when the pool is over its size limit.
+    ineligible: BTreeSet<Arc<OrderedPoolOperation>>,
     /// Time to mine info
     time_to_mine: HashMap<B256, TimeToMineInfo>,
     /// Removed operations, temporarily kept around in case their blocks are
@@ -158,6 +161,7 @@ where
             by_hash: HashMap::new(),
             by_id: HashMap::new(),
             best: BTreeSet::new(),
+            ineligible: BTreeSet::new(),
             time_to_mine: HashMap::new(),
             mined_at_block_number_by_hash: HashMap::new(),
             mined_hashes_with_block_numbers: BTreeSet::new(),
@@ -538,6 +542,7 @@ where
 
         // clear best operations to update price and resort
         self.best.clear();
+        self.ineligible.clear();
 
         for (hash, op) in &mut self.by_hash {
             op.update_gas_price(base_fee);
@@ -648,6 +653,7 @@ where
                             actual_pvg,
                         });
                     }
+                    self.ineligible.insert(op.clone());
                     continue;
                 } else if !op.eligible() {
                     op.set_eligible();
@@ -892,6 +898,7 @@ where
         self.by_hash.clear();
         self.by_id.clear();
         self.best.clear();
+        self.ineligible.clear();
         self.time_to_mine.clear();
         self.mined_at_block_number_by_hash.clear();
         self.mined_hashes_with_block_numbers.clear();
@@ -989,15 +996,26 @@ where
         let mut removed = Vec::new();
 
         while self.pool_size > self.config.max_size_of_pool_bytes {
-            if let Some(worst) = self.best.pop_last() {
-                let hash = worst.uo().hash();
+            let worst = if let Some(worst) = self.ineligible.pop_last() {
+                self.metrics.num_ops_evicted_ineligible.increment(1);
+                worst
+            } else if let Some(worst) = self.best.pop_last() {
+                self.metrics.num_ops_evicted_eligible.increment(1);
+                worst
+            } else {
+                warn!(
+                    "Pool is over its size limit with no operations left to evict ({} tracked)",
+                    self.by_hash.len()
+                );
+                break;
+            };
+            let hash = worst.uo().hash();
 
-                let _ = self
-                    .remove_operation_internal(hash, None)
-                    .context("should have removed the worst operation")?;
+            let _ = self
+                .remove_operation_internal(hash, None)
+                .context("should have removed the worst operation")?;
 
-                removed.push(hash);
-            }
+            removed.push(hash);
         }
 
         Ok(removed)
@@ -1036,6 +1054,8 @@ where
 
         if pool_op.eligible() {
             self.best.insert(pool_op);
+        } else {
+            self.ineligible.insert(pool_op);
         }
 
         let removed = self
@@ -1065,6 +1085,7 @@ where
         let id = &op.po.uo.id();
         self.by_id.remove(id);
         self.best.remove(&op);
+        self.ineligible.remove(&op);
         self.time_to_mine.remove(&hash);
 
         if let Some(block_number) = block_number {
@@ -1385,6 +1406,14 @@ struct PoolMetrics {
     num_reservoir_ops: Gauge,
     #[metric(describe = "the number of ops added")]
     num_ops_added: Counter,
+    #[metric(
+        describe = "the number of ineligible ops evicted because the pool was over its size limit."
+    )]
+    num_ops_evicted_ineligible: Counter,
+    #[metric(
+        describe = "the number of eligible ops evicted because the pool was over its size limit."
+    )]
+    num_ops_evicted_eligible: Counter,
     #[metric(describe = "the number of suspect ops currently in the pool, recomputed each block.")]
     num_suspect_ops: Gauge,
     #[metric(describe = "the number of ops marked suspect by an ambiguous multi-op failure.")]
@@ -2020,14 +2049,17 @@ mod tests {
 
         maintain_at(&mut pool, GLAMSTERDAM_ACTIVATION);
         assert_eq!(pool.best_operations().count(), 1);
+        assert!(pool.ineligible.is_empty());
 
         // a reorg back before the activation raises the requirement
         maintain_at(&mut pool, GLAMSTERDAM_ACTIVATION - 1);
         assert_eq!(pool.best_operations().count(), 0);
         assert_eq!(pool.by_hash.len(), 1);
+        assert_eq!(pool.ineligible.len(), 1);
 
         maintain_at(&mut pool, GLAMSTERDAM_ACTIVATION);
         assert_eq!(pool.best_operations().count(), 1);
+        assert!(pool.ineligible.is_empty());
     }
 
     #[test]
@@ -2291,6 +2323,175 @@ mod tests {
         );
 
         assert_eq!(pool.best_operations().collect::<Vec<_>>().len(), 0);
+    }
+
+    const INELIGIBLE_PVG: u128 = 50_001;
+
+    fn da_pool_with_capacity(max_ops: usize) -> PoolInner<MockDAGasOracleSync> {
+        let mut conf = conf();
+        conf.da_gas_tracking_enabled = true;
+        conf.max_size_of_pool_bytes = max_ops * mem_size_of_ordered_pool_op();
+        pool_with_conf_oracle(conf, MockDAGasOracleSync::default())
+    }
+
+    #[test]
+    fn test_enforce_size_evicts_ineligible_when_best_is_empty() {
+        let max_ops = 5;
+        let mut pool = da_pool_with_capacity(max_ops);
+
+        for i in 0..max_ops * 4 {
+            let op = create_op(Address::random(), i, (i + 1) as u128);
+            let _ = pool.add_operation(op, 0, INELIGIBLE_PVG);
+        }
+
+        assert_eq!(pool.by_hash.len(), max_ops);
+        assert_eq!(pool.ineligible.len(), max_ops);
+        assert!(pool.best.is_empty());
+        assert!(pool.pool_size <= pool.config.max_size_of_pool_bytes);
+    }
+
+    #[test]
+    fn test_enforce_size_evicts_lowest_priority_ineligible_first() {
+        let max_ops = 3;
+        let mut pool = da_pool_with_capacity(max_ops);
+
+        let mut hashes = Vec::new();
+        for i in 0..max_ops {
+            let op = create_op(Address::random(), i, 10 + i as u128);
+            hashes.push(pool.add_operation(op, 0, INELIGIBLE_PVG).unwrap());
+        }
+
+        let op = create_op(Address::random(), max_ops, 100);
+        let new_hash = pool.add_operation(op, 0, INELIGIBLE_PVG).unwrap();
+
+        assert_eq!(pool.by_hash.len(), max_ops);
+        assert!(pool.get_operation_by_hash(hashes[0]).is_none());
+        assert!(pool.get_operation_by_hash(hashes[1]).is_some());
+        assert!(pool.get_operation_by_hash(hashes[2]).is_some());
+        assert!(pool.get_operation_by_hash(new_hash).is_some());
+    }
+
+    #[test]
+    fn test_enforce_size_evicts_ineligible_before_eligible() {
+        let max_ops = 4;
+        let mut pool = da_pool_with_capacity(max_ops);
+
+        // eligible ops have the lowest priority, ineligible ops must still go first
+        let mut eligible_hashes = Vec::new();
+        for i in 0..2 {
+            let op = create_op(Address::random(), i, 1);
+            eligible_hashes.push(pool.add_operation(op, 0, 0).unwrap());
+        }
+        let mut ineligible_hashes = Vec::new();
+        for i in 2..4 {
+            let op = create_op(Address::random(), i, 100);
+            ineligible_hashes.push(pool.add_operation(op, 0, INELIGIBLE_PVG).unwrap());
+        }
+        assert_eq!(pool.by_hash.len(), max_ops);
+
+        // one more eligible op pushes the pool over the cap
+        let op = create_op(Address::random(), 4, 1);
+        let new_hash = pool.add_operation(op, 0, 0).unwrap();
+
+        assert_eq!(pool.by_hash.len(), max_ops);
+        assert!(pool.get_operation_by_hash(ineligible_hashes[0]).is_some());
+        assert!(pool.get_operation_by_hash(ineligible_hashes[1]).is_none());
+        for hash in eligible_hashes.iter().chain([&new_hash]) {
+            assert!(pool.get_operation_by_hash(*hash).is_some());
+        }
+
+        // evict the remaining ineligible op, then fall back to the eligible ops
+        let op = create_op(Address::random(), 5, 2);
+        pool.add_operation(op, 0, 0).unwrap();
+        assert!(pool.get_operation_by_hash(ineligible_hashes[0]).is_none());
+        assert_eq!(pool.best.len(), max_ops);
+        assert!(pool.ineligible.is_empty());
+
+        let op = create_op(Address::random(), 6, 3);
+        pool.add_operation(op, 0, 0).unwrap();
+        assert_eq!(pool.by_hash.len(), max_ops);
+        assert_eq!(pool.best.len(), max_ops);
+    }
+
+    #[test]
+    fn test_enforce_size_discards_new_ineligible_op_when_pool_is_full_of_eligible() {
+        let max_ops = 3;
+        let mut pool = da_pool_with_capacity(max_ops);
+
+        for i in 0..max_ops {
+            let op = create_op(Address::random(), i, 1);
+            pool.add_operation(op, 0, 0).unwrap();
+        }
+
+        let op = create_op(Address::random(), max_ops, 100);
+        let result = pool.add_operation(op, 0, INELIGIBLE_PVG);
+
+        assert!(matches!(result, Err(MempoolError::DiscardedOnInsert)));
+        assert_eq!(pool.best.len(), max_ops);
+        assert!(pool.ineligible.is_empty());
+    }
+
+    #[test]
+    fn test_enforce_size_after_maintenance_makes_ops_ineligible() {
+        let mut conf = conf();
+        conf.chain_spec.da_pre_verification_gas = true;
+        conf.chain_spec.include_da_gas_in_gas_limit = true;
+        conf.da_gas_tracking_enabled = true;
+        let max_ops = 3;
+        conf.max_size_of_pool_bytes = max_ops * mem_size_of_ordered_pool_op();
+
+        let pvg = create_op(Address::random(), 0, 10)
+            .uo
+            .pre_verification_gas();
+
+        // The required PVG varies by a few gas with the random sender bytes, so the DA gas alone
+        // must exceed the op's PVG for maintenance to make it ineligible.
+        let mut oracle = MockDAGasOracleSync::default();
+        oracle
+            .expect_calc_da_gas_sync()
+            .returning(move |_, _, _, _| pvg + 1);
+        let mut pool = pool_with_conf_oracle(conf, oracle);
+
+        for i in 0..max_ops {
+            let op = create_op(Address::random(), i, 10 + i as u128);
+            pool.add_operation(op, 0, pvg).unwrap();
+        }
+        assert_eq!(pool.best.len(), max_ops);
+
+        pool.do_maintenance(
+            0,
+            0.into(),
+            Some(&DAGasBlockData::default()),
+            GasFees::default(),
+            0,
+        );
+        assert!(pool.best.is_empty());
+        assert_eq!(pool.ineligible.len(), max_ops);
+
+        for i in max_ops..max_ops * 3 {
+            let op = create_op(Address::random(), i, 10 + i as u128);
+            let _ = pool.add_operation(op, 0, pvg + 1);
+        }
+        assert_eq!(pool.by_hash.len(), max_ops);
+        assert_eq!(pool.ineligible.len(), max_ops);
+    }
+
+    #[test]
+    fn test_remove_and_clear_drop_ineligible_ops() {
+        let mut pool = da_pool_with_capacity(5);
+
+        let hash = pool
+            .add_operation(create_op(Address::random(), 0, 1), 0, INELIGIBLE_PVG)
+            .unwrap();
+        pool.add_operation(create_op(Address::random(), 1, 1), 0, INELIGIBLE_PVG)
+            .unwrap();
+        assert_eq!(pool.ineligible.len(), 2);
+
+        pool.remove_operation_by_hash(hash);
+        assert_eq!(pool.ineligible.len(), 1);
+
+        pool.clear();
+        assert!(pool.ineligible.is_empty());
     }
 
     #[tokio::test]
