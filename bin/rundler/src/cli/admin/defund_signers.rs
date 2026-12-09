@@ -234,8 +234,9 @@ async fn defund_signer(
 pub(super) enum DefundAmount {
     /// A fixed amount
     Exact(U256),
-    /// The key's balance at send time minus the most the transaction can cost
-    Drain,
+    /// The key's balance at send time minus what it keeps and the most the transaction can
+    /// cost. `AllBut(0)` drains the key.
+    AllBut(U256),
 }
 
 /// A defunding transaction without its value, and the most it can cost the sender.
@@ -351,14 +352,14 @@ pub(super) async fn send_defund_tx(
     signer_args: &SignerArgs,
 ) -> anyhow::Result<(TxHash, U256)> {
     let from = signer.address();
-    let (size_value, balance) = match amount {
+    let (size_value, keep_balance) = match amount {
         DefundAmount::Exact(amount) => (amount, None),
-        DefundAmount::Drain => {
+        DefundAmount::AllBut(keep) => {
             let balance = provider
                 .get_balance(from, None)
                 .await
                 .context("should read the key's balance")?;
-            (balance, Some(balance))
+            (balance, Some((keep, balance)))
         }
     };
     let DefundTx { tx, max_cost } = prepare_defund_tx(
@@ -366,15 +367,15 @@ pub(super) async fn send_defund_tx(
         chain_spec,
         to,
         size_value,
-        balance.is_some(),
+        keep_balance.is_some(),
         provider,
         da_gas_oracle,
         signer_args,
     )
     .await?;
-    let value = match balance {
+    let value = match keep_balance {
         None => size_value,
-        Some(balance) => drain_value(balance, max_cost)?,
+        Some((keep, balance)) => value_keeping(balance, keep, max_cost)?,
     };
     let tx = tx.with_value(value);
 
@@ -392,14 +393,25 @@ pub(super) fn defund_gas_limit(chain_spec: &ChainSpec) -> u64 {
     MIN_GAS_LIMIT.max(chain_spec.transaction_intrinsic_gas() as u64 + MARGIN_OVER_INTRINSIC)
 }
 
-/// What a drain sends: the balance minus the most the transaction can cost.
-pub(super) fn drain_value(balance: U256, max_cost: U256) -> anyhow::Result<U256> {
-    match balance.checked_sub(max_cost) {
+/// What [`DefundAmount::AllBut`] sends: the balance minus `keep` and the most the
+/// transaction can cost, so the key is left with at least `keep`.
+pub(super) fn value_keeping(balance: U256, keep: U256, max_cost: U256) -> anyhow::Result<U256> {
+    let format = alloy_primitives::utils::format_ether;
+    match balance
+        .checked_sub(keep)
+        .and_then(|value| value.checked_sub(max_cost))
+    {
         Some(value) if !value.is_zero() => Ok(value),
-        _ => bail!(
+        _ if keep.is_zero() => bail!(
             "balance {} does not cover the transaction fee {}",
-            alloy_primitives::utils::format_ether(balance),
-            alloy_primitives::utils::format_ether(max_cost)
+            format(balance),
+            format(max_cost)
+        ),
+        _ => bail!(
+            "balance {} does not cover {} to keep plus the transaction fee {}",
+            format(balance),
+            format(keep),
+            format(max_cost)
         ),
     }
 }
@@ -436,19 +448,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drain_sends_the_balance_minus_the_max_cost() {
+    fn value_keeping_leaves_keep_and_the_max_cost() {
         let ether = |s| parse_ether(s).unwrap();
+        // Drain
         assert_eq!(
-            drain_value(ether("0.1"), ether("0.0001")).unwrap(),
+            value_keeping(ether("0.1"), U256::ZERO, ether("0.0001")).unwrap(),
             ether("0.0999")
         );
-        let err = drain_value(ether("0.0001"), ether("0.0001")).unwrap_err();
+        let err = value_keeping(ether("0.0001"), U256::ZERO, ether("0.0001")).unwrap_err();
         assert!(
             err.to_string()
                 .contains("balance 0.000100000000000000 does not cover the transaction fee"),
             "{err}"
         );
-        assert!(drain_value(U256::ZERO, ether("0.0001")).is_err());
+        assert!(value_keeping(U256::ZERO, U256::ZERO, ether("0.0001")).is_err());
+
+        // Keep fund_to
+        assert_eq!(
+            value_keeping(ether("0.15"), ether("0.1"), ether("0.0001")).unwrap(),
+            ether("0.0499")
+        );
+        // A node spent from the key since the plan: nothing left above fund_to and the fee
+        let err = value_keeping(ether("0.1"), ether("0.1"), ether("0.0001")).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "balance 0.100000000000000000 does not cover 0.100000000000000000 to keep plus the transaction fee"
+            ),
+            "{err}"
+        );
+        assert!(value_keeping(ether("0.05"), ether("0.1"), ether("0.0001")).is_err());
     }
 
     #[test]

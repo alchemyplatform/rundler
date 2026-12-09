@@ -13,8 +13,8 @@
 
 //! `admin defund-signers` under `--signer.layout mapping`.
 //!
-//! Moves the balance above `fund_to` out of the selected mapped keys, or with `--drain` the
-//! whole balance minus the transaction fee out of keys no pod registers: to `--to`, or by
+//! Moves the balance above `fund_to` and the transaction fee out of the selected mapped keys,
+//! or with `--drain` the whole balance minus the transaction fee out of keys no pod registers: to `--to`, or by
 //! default to each key's own group funding key. A dry run unless `--broadcast`. Signing uses
 //! plain KMS signers for the selected keys only: no lock, no funder.
 
@@ -86,27 +86,28 @@ pub(super) async fn defund_mapped_signers(
         .context("should read balances")?
         .into_iter()
         .collect::<HashMap<_, _>>();
+    // One fee estimate for the plan; each transaction recomputes its own at send time
+    let key = selected[0];
+    let max_balance = balances.values().copied().max().unwrap_or_default();
+    let fee_reserve = defund_signers::prepare_defund_tx(
+        key.address,
+        chain_spec,
+        destination.for_group(key.group).0,
+        max_balance,
+        true,
+        evm,
+        providers.da_gas_oracle(),
+        &args.signer_args,
+    )
+    .await
+    .context("should estimate the transaction fee")?
+    .max_cost;
     let mode = match fund_to {
-        Some(fund_to) => AmountRule::KeepFundTo(fund_to),
-        None => {
-            // One estimate for the plan; each transaction recomputes its own at send time
-            let key = selected[0];
-            let max_balance = balances.values().copied().max().unwrap_or_default();
-            let fee_reserve = defund_signers::prepare_defund_tx(
-                key.address,
-                chain_spec,
-                destination.for_group(key.group).0,
-                max_balance,
-                true,
-                evm,
-                providers.da_gas_oracle(),
-                &args.signer_args,
-            )
-            .await
-            .context("should estimate the transaction fee")?
-            .max_cost;
-            AmountRule::Drain { fee_reserve }
-        }
+        Some(fund_to) => AmountRule::KeepFundTo {
+            fund_to,
+            fee_reserve,
+        },
+        None => AmountRule::Drain { fee_reserve },
     };
     let plan = build_plan(&selected, &balances, mode, &destination);
 
@@ -153,8 +154,8 @@ pub(super) async fn defund_mapped_signers(
                 .lease_signer_by_address(&address)
                 .context("should lease the key's signer")?;
             let amount = match plan.mode {
-                AmountRule::KeepFundTo(_) => DefundAmount::Exact(row.amount),
-                AmountRule::Drain { .. } => DefundAmount::Drain,
+                AmountRule::KeepFundTo { fund_to, .. } => DefundAmount::AllBut(fund_to),
+                AmountRule::Drain { .. } => DefundAmount::AllBut(U256::ZERO),
             };
             let (tx_hash, amount) = defund_signers::send_defund_tx(
                 &signer,
@@ -336,21 +337,26 @@ pub(super) fn check_drain(selected: &[&MappedKey]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How much moves out of each key.
+/// How much moves out of each key. `fee_reserve` is the estimated most a transfer can cost;
+/// at send time each transaction re-reads the balance and recomputes its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AmountRule {
-    /// `balance - fund_to`
-    KeepFundTo(U256),
-    /// `balance - fee_reserve`, the estimated most a transfer can cost
+    /// `balance - fund_to - fee_reserve`: the key keeps at least `fund_to` after the fee
+    KeepFundTo { fund_to: U256, fee_reserve: U256 },
+    /// `balance - fee_reserve`
     Drain { fee_reserve: U256 },
 }
 
 impl AmountRule {
     fn amount(&self, balance: U256) -> U256 {
         match self {
-            AmountRule::KeepFundTo(keep) | AmountRule::Drain { fee_reserve: keep } => {
-                balance.saturating_sub(*keep)
-            }
+            AmountRule::KeepFundTo {
+                fund_to,
+                fee_reserve,
+            } => balance
+                .saturating_sub(*fund_to)
+                .saturating_sub(*fee_reserve),
+            AmountRule::Drain { fee_reserve } => balance.saturating_sub(*fee_reserve),
         }
     }
 }
@@ -470,11 +476,15 @@ impl Plan {
             "dry run; pass --broadcast to send"
         };
         match self.mode {
-            AmountRule::KeepFundTo(fund_to) => {
+            AmountRule::KeepFundTo {
+                fund_to,
+                fee_reserve,
+            } => {
                 let _ = writeln!(
                     out,
-                    "Defund plan ({mode}). fund_to {}",
-                    mapped::eth(fund_to)
+                    "Defund plan ({mode}). fund_to {}, fee reserve {} (estimated; each transaction recomputes it)",
+                    mapped::eth(fund_to),
+                    mapped::eth(fee_reserve)
                 );
             }
             AmountRule::Drain { fee_reserve } => {
@@ -522,7 +532,7 @@ impl Plan {
         ));
         if self.totals.is_empty() {
             let limit = match self.mode {
-                AmountRule::KeepFundTo(_) => "fund_to",
+                AmountRule::KeepFundTo { .. } => "fund_to plus the fee reserve",
                 AmountRule::Drain { .. } => "the fee reserve",
             };
             let _ = writeln!(
@@ -551,9 +561,13 @@ impl Plan {
             "selected": self.rows.len(),
         }));
         match self.mode {
-            AmountRule::KeepFundTo(fund_to) => {
+            AmountRule::KeepFundTo {
+                fund_to,
+                fee_reserve,
+            } => {
                 record.insert("drain".to_string(), json!(false));
                 mapped::insert_amount(&mut record, "fundTo", fund_to);
+                mapped::insert_amount(&mut record, "feeReserve", fee_reserve);
             }
             AmountRule::Drain { fee_reserve } => {
                 record.insert("drain".to_string(), json!(true));
@@ -768,6 +782,14 @@ mod tests {
         parse_ether(s).unwrap()
     }
 
+    /// Keep `fund_to`, with no fee reserve so the amounts stay round
+    fn keep_fund_to(fund_to: U256) -> AmountRule {
+        AmountRule::KeepFundTo {
+            fund_to,
+            fee_reserve: U256::ZERO,
+        }
+    }
+
     fn funding() -> Vec<FundingKey> {
         FundingGroup::ALL
             .into_iter()
@@ -858,7 +880,7 @@ mod tests {
         let plan = build_plan(
             &selected,
             &balances,
-            AmountRule::KeepFundTo(ether("0.1")),
+            keep_fund_to(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
 
@@ -887,7 +909,7 @@ mod tests {
         let plan = build_plan(
             &selected,
             &balances,
-            AmountRule::KeepFundTo(ether("0.1")),
+            keep_fund_to(ether("0.1")),
             &Destination::Address(to),
         );
         assert!(
@@ -917,19 +939,24 @@ mod tests {
             (v09_a[0].address, ether("0.11")),
             (v09_a[1].address, ether("0.1")),
         ]);
+        // The key keeps fund_to after paying the fee
+        let mode = AmountRule::KeepFundTo {
+            fund_to: ether("0.1"),
+            fee_reserve: ether("0.001"),
+        };
         let plan = build_plan(
             &v09_a,
             &balances,
-            AmountRule::KeepFundTo(ether("0.1")),
+            mode,
             &Destination::OwnFundingKey(funding()),
         );
         let expected = format!(
             "\
-Defund plan (dry run; pass --broadcast to send). fund_to 0.1
+Defund plan (dry run; pass --broadcast to send). fund_to 0.1, fee reserve 0.001 (estimated; each transaction recomputes it)
 ENTRY POINT  GROUP  POS  SELECTED  ADDRESS                                     KMS KEY ID                            BALANCE  DEFUND  TO
-v0.9         a      0    yes       {}  {}  0.11     0.01    0x00000000000000000000000000000000000000F0 (funding a)
+v0.9         a      0    yes       {}  {}  0.11     0.009   0x00000000000000000000000000000000000000F0 (funding a)
 v0.9         a      1    no        {}  {}  0.1      0.0     nothing to defund
-Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
+Total: 0.009 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
 ",
             v09_a[0].address, v09_a[0].kms_key_id, v09_a[1].address, v09_a[1].kms_key_id
         );
@@ -938,14 +965,12 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let nothing = build_plan(
             &v09_a[1..],
             &balances,
-            AmountRule::KeepFundTo(ether("0.1")),
+            mode,
             &Destination::OwnFundingKey(funding()),
         );
-        assert!(
-            nothing
-                .render_text(true)
-                .contains("Nothing to defund: every selected key is at or below fund_to.")
-        );
+        assert!(nothing.render_text(true).contains(
+            "Nothing to defund: every selected key is at or below fund_to plus the fee reserve."
+        ));
     }
 
     #[test]
@@ -961,7 +986,7 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         let plan = build_plan(
             &selected,
             &balances,
-            AmountRule::KeepFundTo(ether("0.1")),
+            keep_fund_to(ether("0.1")),
             &Destination::OwnFundingKey(funding()),
         );
         let records = plan
@@ -974,6 +999,7 @@ Total: 0.01 to 0x00000000000000000000000000000000000000F0 (funding a), 1 keys
         assert_eq!(records[0]["record"], "defundConfig");
         assert_eq!(records[0]["broadcast"], true);
         assert_eq!(records[0]["fundTo"], "0.1");
+        assert_eq!(records[0]["feeReserve"], "0.0");
         assert_eq!(records[0]["drain"], false);
         assert_eq!(records[1]["record"], "defundPlan");
         assert_eq!(records[1]["position"], 0);
