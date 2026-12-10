@@ -329,7 +329,13 @@ impl Display for OpPoolEvent {
                 write!(f, "Removed op from pool.    Op hash: {:?}", op_hash)?;
                 match reason {
                     OpRemovalReason::Rejected { rejection } => {
-                        write!(f, "    Reason: Rejected {{ {rejection} }}")
+                        // Revert strings can contain line breaks; keep the log entry on one line
+                        write!(
+                            f,
+                            "    Reason: Rejected {{ {}: {} }}",
+                            rejection.kind,
+                            rejection.message.escape_debug()
+                        )
                     }
                     OpRemovalReason::Replaced { replaced_by } => {
                         write!(
@@ -389,4 +395,24 @@ impl Display for OpPoolEvent {
 
 fn format_entity_status(name: &str, status: Option<&EntityStatus>) -> String {
     strs::to_string_or_empty(status.map(|status| format!("    {name}: {:?}", status.address)))
+}
+
+#[cfg(test)]
+mod tests {
+    use rundler_types::pool::{OpRejection, OpRejectionKind};
+
+    use super::*;
+
+    #[test]
+    fn rejected_reason_logged_on_one_line() {
+        let event = OpPoolEvent::RemovedOp {
+            op_hash: B256::ZERO,
+            reason: OpRemovalReason::Rejected {
+                rejection: OpRejection::new(OpRejectionKind::FailedInBundle, "line one\nline two"),
+            },
+        };
+        let line = event.to_string();
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains(r"line one\nline two"), "{line}");
+    }
 }

@@ -416,7 +416,7 @@ A drop is **not terminal**. It means this bundler removed the operation from its
 2. a reorg orphans the block that held such a bundle and the transaction is mined again, or
 3. the same operation was also sent to another bundler.
 
-The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`.
+The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. This only holds within the block range the mined lookup searches. If the block option parameter (or the default lookup range) excludes the block that mined the operation, the response can be "unknown" with a `dropReason`.
 
 Drop records are best effort. They are kept for `--pool.drop_store_ttl_secs` (48 hours by default), in Redis when `--pool.drop_store_redis_uri` is set and in memory otherwise (lost on restart). A record can also be missing if the store was slow or unavailable. A missing `dropReason` does not mean the operation was not dropped.
 

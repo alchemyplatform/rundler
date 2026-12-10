@@ -21,7 +21,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use redis::{
-    AsyncConnectionConfig, Client, Cmd, FromRedisValue, RedisError, RedisResult,
+    AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, RedisError, RedisResult,
     aio::MultiplexedConnection, cluster::ClusterClientBuilder, cluster_async::ClusterConnection,
 };
 use rundler_types::pool::DroppedOp;
@@ -70,7 +70,9 @@ impl Connection {
     }
 }
 
-type ConnectResult = Option<Result<Connection, String>>;
+/// A connection and its generation, so an error only resets the connection that produced it
+type Generation = u64;
+type ConnectResult = Option<Result<(Generation, Connection), String>>;
 
 /// Owns the connection. Connection setup runs in its own task, so a caller
 /// that gives up (for example a status read hitting its deadline) does not
@@ -82,13 +84,14 @@ struct ConnectionManager {
 
 #[derive(Default)]
 struct ConnectionState {
-    conn: Option<Connection>,
+    conn: Option<(Generation, Connection)>,
+    next_generation: Generation,
     connecting: Option<watch::Receiver<ConnectResult>>,
     last_failure: Option<Instant>,
 }
 
 impl ConnectionManager {
-    async fn get(self: &Arc<Self>) -> anyhow::Result<Connection> {
+    async fn get(self: &Arc<Self>) -> anyhow::Result<(Generation, Connection)> {
         let mut rx = {
             let mut state = self.state.lock();
             if let Some(conn) = &state.conn {
@@ -129,9 +132,11 @@ impl ConnectionManager {
             state.connecting = None;
             match result {
                 Ok(conn) => {
-                    state.conn = Some(conn.clone());
+                    let generation = state.next_generation;
+                    state.next_generation += 1;
+                    state.conn = Some((generation, conn.clone()));
                     state.last_failure = None;
-                    Ok(conn)
+                    Ok((generation, conn))
                 }
                 Err(error) => {
                     state.last_failure = Some(Instant::now());
@@ -142,8 +147,11 @@ impl ConnectionManager {
         let _ = tx.send(Some(result));
     }
 
-    fn reset(&self) {
-        self.state.lock().conn = None;
+    fn reset(&self, generation: Generation) {
+        let mut state = self.state.lock();
+        if state.conn.as_ref().is_some_and(|(g, _)| *g == generation) {
+            state.conn = None;
+        }
     }
 }
 
@@ -199,17 +207,24 @@ impl RedisDropStore {
         format!("rundler:{}:dropped:{hash:?}", self.chain_id)
     }
 
-    async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> anyhow::Result<T> {
-        let conn = self.conn.get().await?;
-        match conn.query(cmd).await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if needs_reconnect(&error) {
-                    self.conn.reset();
-                }
-                Err(error.into())
+    async fn query<T: FromRedisValue + Send + 'static>(&self, cmd: &Cmd) -> anyhow::Result<T> {
+        let (generation, conn) = self.conn.get().await?;
+        let manager = self.conn.clone();
+        let cmd = cmd.clone();
+        // Spawned so the driver's response timeout, and the reset below, still run
+        // when the caller stops waiting first (status reads give up after 100 ms).
+        tokio::spawn(async move {
+            let result = conn.query(&cmd).await;
+            if let Err(error) = &result
+                && needs_reconnect(error)
+            {
+                manager.reset(generation);
             }
-        }
+            result
+        })
+        .await
+        .context("drop store redis query task failed")?
+        .map_err(Into::into)
     }
 }
 
@@ -218,7 +233,9 @@ fn is_cluster_enabled(info: &str) -> bool {
 }
 
 fn needs_reconnect(error: &RedisError) -> bool {
-    error.is_io_error()
+    // READONLY: still connected to a primary that was demoted by a failover
+    error.kind() == ErrorKind::ReadOnly
+        || error.is_io_error()
         || error.is_connection_dropped()
         || error.is_connection_refusal()
         || error.is_timeout()
@@ -280,6 +297,14 @@ mod tests {
         assert!(!is_cluster_enabled("# Cluster\r\ncluster_enabled:0\r\n"));
     }
 
+    #[test]
+    fn readonly_error_needs_reconnect() {
+        let error = RedisError::from((ErrorKind::ReadOnly, "READONLY"));
+        assert!(needs_reconnect(&error));
+        let error = RedisError::from((ErrorKind::TypeError, "WRONGTYPE"));
+        assert!(!needs_reconnect(&error));
+    }
+
     #[tokio::test]
     async fn unreachable_redis_errors_and_backs_off() {
         // nothing listens on port 1
@@ -307,6 +332,13 @@ mod tests {
         })
         .await
         .expect("connection should be set up after the first read timed out");
+
+        // An error from an older connection does not reset the current one
+        let generation = store.conn.state.lock().conn.as_ref().unwrap().0;
+        store.conn.reset(generation + 1);
+        assert!(store.conn.state.lock().conn.is_some());
+        store.conn.reset(generation);
+        assert!(store.conn.state.lock().conn.is_none());
 
         // Random keys land in different cluster slots, so a cluster run exercises redirects
         for _ in 0..10 {

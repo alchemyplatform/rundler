@@ -126,23 +126,19 @@ where
 
     fn remove_operations_with_reason(&self, hashes: &[B256], reason: OpRemovalReason) {
         let mut count: u64 = 0;
-        let mut removed_hashes = vec![];
         {
             let mut state = self.state.write();
             for hash in hashes {
                 if let Some(op) = state.pool.remove_operation_by_hash(*hash) {
                     self.paymaster.remove_operation(&op.uo.id());
                     count += 1;
-                    removed_hashes.push(*hash);
+                    // Emitted under the state lock, see add_operation
+                    self.emit(OpPoolEvent::RemovedOp {
+                        op_hash: *hash,
+                        reason: reason.clone(),
+                    });
                 }
             }
-        }
-
-        for hash in removed_hashes {
-            self.emit(OpPoolEvent::RemovedOp {
-                op_hash: hash,
-                reason: reason.clone(),
-            })
         }
         self.ep_specific_metrics.removed_operations.increment(count);
     }
@@ -168,7 +164,8 @@ where
     }
 
     fn remove_entity(&self, entity: Entity) {
-        let removed_op_hashes = self.state.write().pool.remove_entity(entity);
+        let mut state = self.state.write();
+        let removed_op_hashes = state.pool.remove_entity(entity);
         let count = removed_op_hashes.len();
         self.emit(OpPoolEvent::RemovedEntity { entity });
         for op_hash in removed_op_hashes {
@@ -177,6 +174,7 @@ where
                 reason: OpRemovalReason::EntityRemoved { entity },
             })
         }
+        drop(state);
         self.ep_specific_metrics
             .removed_operations
             .increment(count as u64);
@@ -365,12 +363,8 @@ where
             // Remove throttled ops that were included in the block
             self.state.write().throttled_ops.remove(&op.hash);
 
-            if let Some(pool_op) = self
-                .state
-                .write()
-                .pool
-                .mine_operation(op, update.latest_block_number)
-            {
+            let mut state = self.state.write();
+            if let Some(pool_op) = state.pool.mine_operation(op, update.latest_block_number) {
                 // Only account for an entity once
                 for entity_addr in pool_op.entities().map(|e| e.address).unique() {
                     self.reputation.add_included(entity_addr);
@@ -951,14 +945,9 @@ where
 
         let hash = po.uo.hash();
 
+        let mut state = self.state.write();
         // This can return none if the operation was removed by another thread
-        if self
-            .state
-            .write()
-            .pool
-            .remove_operation_by_hash(hash)
-            .is_none()
-        {
+        if state.pool.remove_operation_by_hash(hash).is_none() {
             return Ok(None);
         }
 
@@ -1058,8 +1047,8 @@ where
 
     fn clear_state(&self, clear_mempool: bool, clear_paymaster: bool, clear_reputation: bool) {
         if clear_mempool {
-            let removed = self.state.write().pool.clear();
-            for op_hash in removed {
+            let mut state = self.state.write();
+            for op_hash in state.pool.clear() {
                 self.emit(OpPoolEvent::RemovedOp {
                     op_hash,
                     reason: OpRemovalReason::Requested,

@@ -134,7 +134,8 @@ impl DropRecorder {
                         message: drop_reason.message,
                         replaced_by: drop_reason.replaced_by,
                         entry_point: event.entry_point,
-                        dropped_at: unix_now(),
+                        // stamped by the writer, so it matches when the TTL starts
+                        dropped_at: 0,
                         dropped_at_block: self.latest_block,
                     },
                 ))
@@ -161,10 +162,13 @@ impl DropRecorder {
     ) {
         while let Some(cmd) = rx.recv().await {
             let (result, success_counter) = match cmd {
-                WriteCmd::Record(hash, op) => (
-                    tokio::time::timeout(WRITE_TIMEOUT, store.record(hash, op)).await,
-                    &metrics.records_written,
-                ),
+                WriteCmd::Record(hash, mut op) => {
+                    op.dropped_at = unix_now();
+                    (
+                        tokio::time::timeout(WRITE_TIMEOUT, store.record(hash, op)).await,
+                        &metrics.records_written,
+                    )
+                }
                 WriteCmd::Delete(hash) => (
                     tokio::time::timeout(WRITE_TIMEOUT, store.delete(hash)).await,
                     &metrics.delete_commands,
@@ -295,7 +299,6 @@ mod tests {
         assert_eq!(op.message.as_deref(), Some("AA21 didn't pay prefund"));
         assert_eq!(op.entry_point, EP);
         assert_eq!(op.dropped_at_block, Some(42));
-        assert!(op.dropped_at > 0);
     }
 
     #[test]
@@ -345,10 +348,9 @@ mod tests {
         drop(events_tx);
         handle.await.unwrap();
 
-        assert_eq!(
-            store.get(dropped).await.unwrap().map(|op| op.code),
-            Some(DropReasonCode::PoolFull)
-        );
+        let record = store.get(dropped).await.unwrap().unwrap();
+        assert_eq!(record.code, DropReasonCode::PoolFull);
+        assert!(record.dropped_at > 0, "stamped when written");
         assert_eq!(store.get(re_added).await.unwrap(), None);
         assert_eq!(store.get(mined).await.unwrap(), None);
     }
