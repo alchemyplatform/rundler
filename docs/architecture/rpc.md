@@ -393,14 +393,14 @@ The `dropReason` object contains:
 
 - `code`: Why the operation was dropped. One of the codes below.
 - `message`: Human-readable detail, for example the entry point revert reason (`AA21 didn't pay prefund`). Omitted when there is none. The text is not stable; match on `code`.
-- `replacedBy`: The hash of the operation that replaced this one. Only set for `replaced`.
+- `replacedBy`: The hash of the operation that replaced this one, or of the operation with the same sender and nonce that was mined. Only set for `replaced`.
 - `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
-- `droppedAtBlock`: The latest block the mempool had processed when the drop was recorded. Omitted if unknown.
+- `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be one block ahead of the block the mempool was processing. Omitted if unknown.
 
 | `code`               | Meaning                                                                                                  |
 | -------------------- | -------------------------------------------------------------------------------------------------------- |
-| `replaced`           | Replaced by an operation with the same sender and nonce and higher fees.                                 |
-| `expired`            | The operation's valid time range ended, or it stayed in the mempool longer than the configured maximum. |
+| `replaced`           | Replaced by an operation with the same sender and nonce: a higher-fee replacement, or another operation with that nonce that was mined. `replacedBy` is that operation's hash. |
+| `expired`            | The operation's valid time range ended or had too little time left to be bundled, or it stayed in the mempool longer than the configured maximum. |
 | `rejected`           | The bundle builder rejected it, usually because it failed simulation. `message` has the revert reason.  |
 | `conditionNotMet`    | A storage slot condition the operation depends on was not met.                                           |
 | `staleAuthorization` | The operation's EIP-7702 authorization nonce went stale.                                                 |

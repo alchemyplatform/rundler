@@ -43,8 +43,10 @@ struct DropRecorderMetrics {
     write_errors: Counter,
     #[metric(describe = "the number of drop records discarded because the write queue was full.")]
     records_dropped_queue_full: Counter,
-    #[metric(describe = "the number of drop records deleted because the op was added again.")]
-    records_deleted: Counter,
+    #[metric(
+        describe = "the number of delete commands completed for ops added to the pool, whether or not a record existed."
+    )]
+    delete_commands: Counter,
     #[metric(describe = "the number of pool events missed because the recorder lagged.")]
     events_lagged: Counter,
 }
@@ -165,7 +167,7 @@ impl DropRecorder {
                 ),
                 WriteCmd::Delete(hash) => (
                     tokio::time::timeout(WRITE_TIMEOUT, store.delete(hash)).await,
-                    &metrics.records_deleted,
+                    &metrics.delete_commands,
                 ),
             };
             match result {

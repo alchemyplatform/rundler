@@ -169,6 +169,13 @@ pub enum OpRemovalReason {
         /// Hash of the new operation that replaced this one
         replaced_by: B256,
     },
+    /// Op was removed because another operation with the same sender and
+    /// nonce was mined, typically the op it replaced, from a bundle that was
+    /// already broadcast
+    SameNonceMined {
+        /// Hash of the mined operation
+        mined_hash: B256,
+    },
     /// Op was removed because the provider terminally rejected its
     /// single-operation bundle
     TerminalRpcError,
@@ -240,6 +247,11 @@ impl OpRemovalReason {
                 DropReasonCode::Replaced,
                 Some("replaced by an operation with higher fees".to_string()),
                 Some(*replaced_by),
+            ),
+            OpRemovalReason::SameNonceMined { mined_hash } => (
+                DropReasonCode::Replaced,
+                Some("another operation with the same sender and nonce was mined".to_string()),
+                Some(*mined_hash),
             ),
             OpRemovalReason::TerminalRpcError => (
                 DropReasonCode::SubmissionFailed,

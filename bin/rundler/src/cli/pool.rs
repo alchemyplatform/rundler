@@ -264,6 +264,7 @@ pub struct PoolArgs {
         long = "pool.drop_store_redis_uri",
         name = "pool.drop_store_redis_uri",
         env = "POOL_DROP_STORE_REDIS_URI",
+        hide_env_values = true,
         default_value = "",
         value_parser = super::parse_secret
     )]
@@ -274,7 +275,8 @@ pub struct PoolArgs {
         long = "pool.drop_store_ttl_secs",
         name = "pool.drop_store_ttl_secs",
         env = "POOL_DROP_STORE_TTL_SECS",
-        default_value = "172800"
+        default_value = "172800",
+        value_parser = clap::value_parser!(u64).range(1..=31_536_000)
     )]
     pub drop_store_ttl_secs: u64,
 }

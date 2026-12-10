@@ -240,7 +240,7 @@ List of command line options for configuring the Pool.
   - env: _POOL_SUSPECT_RPC_BACKOFF_MAX_SECS_
 - `--pool.drop_store_redis_uri`: Redis URI for the store of dropped user operation records, returned as `dropReason` by `rundler_getUserOperationStatus`. Works with a single node or a cluster (detected with `INFO cluster`). When empty, records are kept in memory and lost on restart. Treated as a secret. (default: `""`)
   - env: _POOL_DROP_STORE_REDIS_URI_
-- `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds (default: `172800`)
+- `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds, from 1 to 31536000 (default: `172800`)
   - env: _POOL_DROP_STORE_TTL_SECS_
 
 ## Builder Options

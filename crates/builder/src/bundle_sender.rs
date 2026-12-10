@@ -1116,11 +1116,15 @@ where
             BundleOutcome::MarkSuspect,
         );
 
-        join!(
-            remove_ops_future,
-            update_entities_future,
-            mark_suspect_future
-        );
+        // Remove rejected ops before updating entities: an entity ban removes every op
+        // using the entity, and would otherwise record those ops without their rejection
+        // reason.
+        let remove_then_update_entities = async {
+            remove_ops_future.await;
+            update_entities_future.await;
+        };
+
+        join!(remove_then_update_entities, mark_suspect_future);
 
         // Check if bundle is empty
         if bundle_data.is_empty() {

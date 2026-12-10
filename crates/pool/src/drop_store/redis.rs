@@ -11,7 +11,10 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::B256;
 use anyhow::Context;
@@ -22,7 +25,7 @@ use redis::{
     aio::MultiplexedConnection, cluster::ClusterClientBuilder, cluster_async::ClusterConnection,
 };
 use rundler_types::pool::DroppedOp;
-use tokio::sync::RwLock;
+use tokio::sync::watch;
 
 use super::DropStore;
 
@@ -37,11 +40,9 @@ const CLUSTER_RETRIES: u32 = 2;
 /// `INFO cluster` and uses the cluster client when cluster mode is enabled.
 /// Keys are `rundler:<chain_id>:dropped:<uo_hash>`, written with `SET ... EX <ttl>`.
 pub struct RedisDropStore {
-    uri: String,
     chain_id: u64,
     ttl_secs: u64,
-    conn: RwLock<Option<Connection>>,
-    last_connect_failure: Mutex<Option<Instant>>,
+    conn: Arc<ConnectionManager>,
 }
 
 impl std::fmt::Debug for RedisDropStore {
@@ -69,16 +70,128 @@ impl Connection {
     }
 }
 
+type ConnectResult = Option<Result<Connection, String>>;
+
+/// Owns the connection. Connection setup runs in its own task, so a caller
+/// that gives up (for example a status read hitting its deadline) does not
+/// cancel it; the next caller finds the connection ready.
+struct ConnectionManager {
+    uri: String,
+    state: Mutex<ConnectionState>,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    conn: Option<Connection>,
+    connecting: Option<watch::Receiver<ConnectResult>>,
+    last_failure: Option<Instant>,
+}
+
+impl ConnectionManager {
+    async fn get(self: &Arc<Self>) -> anyhow::Result<Connection> {
+        let mut rx = {
+            let mut state = self.state.lock();
+            if let Some(conn) = &state.conn {
+                return Ok(conn.clone());
+            }
+            match &state.connecting {
+                Some(rx) => rx.clone(),
+                None => {
+                    if let Some(failed_at) = state.last_failure
+                        && failed_at.elapsed() < RECONNECT_BACKOFF
+                    {
+                        anyhow::bail!("drop store redis connection failed recently, backing off");
+                    }
+                    let (tx, rx) = watch::channel(None);
+                    state.connecting = Some(rx.clone());
+                    tokio::spawn(self.clone().connect_task(tx));
+                    rx
+                }
+            }
+        };
+
+        let result = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow::anyhow!("drop store redis connection task ended"))?
+            .clone();
+        match result {
+            Some(Ok(conn)) => Ok(conn),
+            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            None => unreachable!("waited for a result"),
+        }
+    }
+
+    async fn connect_task(self: Arc<Self>, tx: watch::Sender<ConnectResult>) {
+        let result = connect(&self.uri).await;
+        let result = {
+            let mut state = self.state.lock();
+            state.connecting = None;
+            match result {
+                Ok(conn) => {
+                    state.conn = Some(conn.clone());
+                    state.last_failure = None;
+                    Ok(conn)
+                }
+                Err(error) => {
+                    state.last_failure = Some(Instant::now());
+                    Err(format!("{error:#}"))
+                }
+            }
+        };
+        let _ = tx.send(Some(result));
+    }
+
+    fn reset(&self) {
+        self.state.lock().conn = None;
+    }
+}
+
+async fn connect(uri: &str) -> anyhow::Result<Connection> {
+    let client = Client::open(uri)?;
+    let mut conn = client
+        .get_multiplexed_async_connection_with_config(
+            &AsyncConnectionConfig::new()
+                .set_connection_timeout(CONNECTION_TIMEOUT)
+                .set_response_timeout(RESPONSE_TIMEOUT),
+        )
+        .await
+        .context("should connect to drop store redis")?;
+
+    let info: String = redis::cmd("INFO")
+        .arg("cluster")
+        .query_async(&mut conn)
+        .await
+        .context("should query drop store redis INFO cluster")?;
+
+    if is_cluster_enabled(&info) {
+        let cluster_conn = ClusterClientBuilder::new(vec![uri])
+            .connection_timeout(CONNECTION_TIMEOUT)
+            .response_timeout(RESPONSE_TIMEOUT)
+            .retries(CLUSTER_RETRIES)
+            .build()?
+            .get_async_connection()
+            .await
+            .context("should connect to drop store redis cluster")?;
+        tracing::info!("Connected to drop store redis in cluster mode");
+        Ok(Connection::Cluster(cluster_conn))
+    } else {
+        tracing::info!("Connected to drop store redis in single-node mode");
+        Ok(Connection::Single(conn))
+    }
+}
+
 impl RedisDropStore {
     /// Creates a store. Only validates the URI; connects on first use.
     pub fn new(uri: &str, chain_id: u64, ttl: Duration) -> anyhow::Result<Self> {
         Client::open(uri).context("invalid drop store redis URI")?;
         Ok(Self {
-            uri: uri.to_string(),
             chain_id,
             ttl_secs: ttl.as_secs().max(1),
-            conn: RwLock::new(None),
-            last_connect_failure: Mutex::new(None),
+            conn: Arc::new(ConnectionManager {
+                uri: uri.to_string(),
+                state: Mutex::new(ConnectionState::default()),
+            }),
         })
     }
 
@@ -86,75 +199,13 @@ impl RedisDropStore {
         format!("rundler:{}:dropped:{hash:?}", self.chain_id)
     }
 
-    async fn connection(&self) -> anyhow::Result<Connection> {
-        if let Some(conn) = self.conn.read().await.as_ref() {
-            return Ok(conn.clone());
-        }
-
-        let mut guard = self.conn.write().await;
-        if let Some(conn) = guard.as_ref() {
-            return Ok(conn.clone());
-        }
-        if let Some(failed_at) = *self.last_connect_failure.lock()
-            && failed_at.elapsed() < RECONNECT_BACKOFF
-        {
-            anyhow::bail!("drop store redis connection failed recently, backing off");
-        }
-
-        match self.connect().await {
-            Ok(conn) => {
-                *self.last_connect_failure.lock() = None;
-                *guard = Some(conn.clone());
-                Ok(conn)
-            }
-            Err(error) => {
-                *self.last_connect_failure.lock() = Some(Instant::now());
-                Err(error)
-            }
-        }
-    }
-
-    async fn connect(&self) -> anyhow::Result<Connection> {
-        let client = Client::open(self.uri.as_str())?;
-        let mut conn = client
-            .get_multiplexed_async_connection_with_config(
-                &AsyncConnectionConfig::new()
-                    .set_connection_timeout(CONNECTION_TIMEOUT)
-                    .set_response_timeout(RESPONSE_TIMEOUT),
-            )
-            .await
-            .context("should connect to drop store redis")?;
-
-        let info: String = redis::cmd("INFO")
-            .arg("cluster")
-            .query_async(&mut conn)
-            .await
-            .context("should query drop store redis INFO cluster")?;
-
-        if is_cluster_enabled(&info) {
-            let cluster_conn = ClusterClientBuilder::new(vec![self.uri.as_str()])
-                .connection_timeout(CONNECTION_TIMEOUT)
-                .response_timeout(RESPONSE_TIMEOUT)
-                .retries(CLUSTER_RETRIES)
-                .build()?
-                .get_async_connection()
-                .await
-                .context("should connect to drop store redis cluster")?;
-            tracing::info!("Connected to drop store redis in cluster mode");
-            Ok(Connection::Cluster(cluster_conn))
-        } else {
-            tracing::info!("Connected to drop store redis in single-node mode");
-            Ok(Connection::Single(conn))
-        }
-    }
-
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> anyhow::Result<T> {
-        let conn = self.connection().await?;
+        let conn = self.conn.get().await?;
         match conn.query(cmd).await {
             Ok(value) => Ok(value),
             Err(error) => {
                 if needs_reconnect(&error) {
-                    *self.conn.write().await = None;
+                    self.conn.reset();
                 }
                 Err(error.into())
             }
@@ -246,6 +297,17 @@ mod tests {
             return;
         };
         let store = RedisDropStore::new(&uri, 31337, Duration::from_secs(60)).unwrap();
+
+        // A read that gives up before the connection is set up does not cancel the setup
+        let _ = tokio::time::timeout(Duration::from_nanos(1), store.get(B256::ZERO)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.conn.state.lock().conn.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connection should be set up after the first read timed out");
+
         // Random keys land in different cluster slots, so a cluster run exercises redirects
         for _ in 0..10 {
             let hash = B256::random();

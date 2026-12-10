@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use rundler_types::pool::DroppedOp;
 
-use super::DropStore;
+use super::{DropStore, MAX_DROP_STORE_TTL};
 
 /// In-process drop store with a TTL and a maximum number of entries.
 ///
@@ -50,10 +50,11 @@ struct Entry {
 }
 
 impl InMemoryDropStore {
-    /// Creates a store. `max_entries` must be at least 1.
+    /// Creates a store. `ttl` is capped at `MAX_DROP_STORE_TTL` and `max_entries`
+    /// raised to at least 1.
     pub fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            ttl,
+            ttl: ttl.min(MAX_DROP_STORE_TTL),
             max_entries: max_entries.max(1),
             state: Mutex::new(State::default()),
         }

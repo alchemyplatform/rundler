@@ -40,6 +40,9 @@ pub const DROP_STORE_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// Maximum number of records kept by the in-memory store
 pub(crate) const IN_MEMORY_DROP_STORE_MAX_ENTRIES: usize = 100_000;
 
+/// Longest allowed record TTL (one year)
+pub const MAX_DROP_STORE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Store of dropped user operation records, keyed by user operation hash
 #[async_trait]
 pub trait DropStore: Send + Sync + 'static {
@@ -62,6 +65,11 @@ pub fn new_drop_store(
     chain_id: u64,
     ttl: Duration,
 ) -> anyhow::Result<Arc<dyn DropStore>> {
+    anyhow::ensure!(
+        !ttl.is_zero() && ttl <= MAX_DROP_STORE_TTL,
+        "drop store TTL must be between 1 second and {} seconds, got {ttl:?}",
+        MAX_DROP_STORE_TTL.as_secs()
+    );
     if redis_uri.is_empty() {
         Ok(Arc::new(InMemoryDropStore::new(
             ttl,
@@ -180,6 +188,13 @@ mod tests {
         async fn delete(&self, _hash: B256) -> anyhow::Result<()> {
             anyhow::bail!("down")
         }
+    }
+
+    #[test]
+    fn ttl_is_validated() {
+        assert!(new_drop_store("", 1, Duration::ZERO).is_err());
+        assert!(new_drop_store("", 1, Duration::from_secs(u64::MAX)).is_err());
+        assert!(new_drop_store("", 1, MAX_DROP_STORE_TTL).is_ok());
     }
 
     #[tokio::test]

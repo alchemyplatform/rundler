@@ -17,7 +17,7 @@ use alloy_primitives::{Address, B256, U256};
 use rundler_provider::TransactionRequest;
 use rundler_sim::{SimulationError, ViolationError};
 use rundler_types::{
-    GasFees, Timestamp, ValidTimeRange,
+    GasFees, TIME_RANGE_BUFFER, Timestamp, ValidTimeRange,
     pool::{OpRejection, OpRejectionKind},
 };
 use rundler_utils::strs;
@@ -256,9 +256,11 @@ impl OpRejectionReason {
             OpRejectionReason::InvalidTimeRange { valid_range } => OpRejection::new(
                 OpRejectionKind::InvalidTimeRange,
                 format!(
-                    "outside valid time range: valid after {} until {} (unix seconds)",
+                    "outside the time window in which it can be bundled: valid after {} until {} \
+                     (unix seconds), and the bundler needs at least {} seconds of validity left",
                     valid_range.valid_after.seconds_since_epoch(),
-                    valid_range.valid_until.seconds_since_epoch()
+                    valid_range.valid_until.seconds_since_epoch(),
+                    TIME_RANGE_BUFFER.as_secs()
                 ),
             ),
             OpRejectionReason::StaleEip7702Auth {
