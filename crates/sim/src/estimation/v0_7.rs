@@ -421,7 +421,7 @@ where
         metered_error: GasEstimationError,
     ) -> Result<GasEstimate, GasEstimationError> {
         self.reservoir
-            .estimate_reservoir_mode(args, metered_error)
+            .estimate_reservoir_mode(args, metered_error, async |_| true)
             .await
     }
 

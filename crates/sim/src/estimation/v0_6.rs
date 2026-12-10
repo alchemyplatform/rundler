@@ -355,19 +355,20 @@ where
 
     /// Reservoir mode for an op whose metered estimate failed with `error`. An op whose paymaster
     /// returns a postOp context gets `error` instead: v0.6 does not support it in reservoir mode
-    /// (see [`gas::reservoir_mode_supports_post_op`]).
+    /// (see [`gas::reservoir_mode_supports_post_op`]). The check runs under the reservoir-mode
+    /// permit and deadline.
     async fn reservoir_fallback(
         &self,
         args: ReservoirArgs<'_, UserOperation>,
         error: GasEstimationError,
     ) -> Result<GasEstimate, GasEstimationError> {
-        if !gas::reservoir_mode_supports_post_op(args.full_op.entry_point_version())
-            && <UserOperation as ReservoirUserOperation>::has_paymaster(args.op)
-            && !self.paymaster_skips_post_op(&args).await
-        {
-            return Err(error);
-        }
-        self.reservoir.estimate_reservoir_mode(args, error).await
+        self.reservoir
+            .estimate_reservoir_mode(args, error, async |args| {
+                gas::reservoir_mode_supports_post_op(args.full_op.entry_point_version())
+                    || !<UserOperation as ReservoirUserOperation>::has_paymaster(args.op)
+                    || self.paymaster_skips_post_op(args).await
+            })
+            .await
     }
 
     /// Whether the op's paymaster returns no postOp context, from `simulateValidation` at fees of
@@ -2352,6 +2353,27 @@ mod tests {
         let error = run_reservoir(entry, provider, paymaster_op(), 1_300_000)
             .await
             .unwrap_err();
+
+        assert!(matches!(error, GasEstimationError::CallGasLimitTooLow(1)));
+        assert_eq!(simulations.load(Ordering::Relaxed), 0);
+    }
+
+    /// The postOp context check is part of the fallback, so it needs a reservoir-mode permit as
+    /// the simulations do: with none free, `simulateValidation` does not run, and the op keeps
+    /// the metered error.
+    #[tokio::test]
+    async fn test_reservoir_mode_post_op_check_needs_a_permit() {
+        let (mut entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        entry.expect_simulate_validation().never();
+        let settings = Settings {
+            max_concurrent_reservoir_estimations: 0,
+            ..reservoir_settings()
+        };
+
+        let error =
+            run_reservoir_with_settings(entry, provider, paymaster_op(), 1_300_000, settings)
+                .await
+                .unwrap_err();
 
         assert!(matches!(error, GasEstimationError::CallGasLimitTooLow(1)));
         assert_eq!(simulations.load(Ordering::Relaxed), 0);

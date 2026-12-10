@@ -292,11 +292,16 @@ where
     /// the metered estimate, and PVG pays for all of `R`, as the bundle's reservoir is the PVG
     /// surplus: state the reservoir pays is not metered by the entry point. See
     /// `docs/architecture/glamsterdam_pvg.md`.
+    ///
+    /// `allowed` says whether the op may use reservoir mode at all, as an entry point version
+    /// may rule out some ops. It runs under the same permit and deadline as the simulations; if
+    /// it says no, or does not finish in time, `metered_error` is returned.
     #[instrument(skip_all)]
     pub(super) async fn estimate_reservoir_mode(
         &self,
         args: ReservoirArgs<'_, E::UO>,
         metered_error: GasEstimationError,
+        allowed: impl AsyncFnOnce(&ReservoirArgs<'_, E::UO>) -> bool,
     ) -> Result<GasEstimate, GasEstimationError> {
         self.metrics.reservoir_fallbacks.increment(1);
         let Ok(_permit) = self.reservoir_permits.try_acquire() else {
@@ -306,6 +311,14 @@ where
 
         let _timer = CustomTimerGuard::new(self.metrics.reservoir_estimation_ms.clone());
         let deadline = tokio::time::Instant::now() + self.settings.reservoir_simulation_timeout;
+        match tokio::time::timeout_at(deadline, allowed(&args)).await {
+            Ok(true) => {}
+            Ok(false) => return Err(metered_error),
+            Err(_) => {
+                tracing::warn!("reservoir-mode eligibility check timed out");
+                return Err(metered_error);
+            }
+        }
         let measured = tokio::time::timeout_at(deadline, self.simulate_state_gas(&args)).await;
         let state_gas = match measured {
             Ok(Ok(Some(state_gas))) => state_gas,
