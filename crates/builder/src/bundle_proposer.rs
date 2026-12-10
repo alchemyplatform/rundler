@@ -374,6 +374,7 @@ where
                 balances_by_paymaster,
                 eip7702_sender_states,
                 &chain_spec,
+                block_timestamp,
             )
             .await;
         while !context.is_empty() {
@@ -954,6 +955,7 @@ where
         mut balances_by_paymaster: HashMap<Address, U256>,
         eip7702_sender_states: HashMap<Address, Eip7702SenderState>,
         chain_spec: &ChainSpec,
+        block_timestamp: u64,
     ) -> ProposalContext<EP::UO> {
         if max_bundle_fee == U256::ZERO {
             warn!("Max bundle fee is zero, skipping bundle");
@@ -970,6 +972,7 @@ where
         let mut context = ProposalContext::<EP::UO>::new(sender_eoa);
         let mut paymasters_to_reject = Vec::<EntityInfo>::new();
         let mut passed_target = false;
+        let block_timestamp = Timestamp::new(block_timestamp);
 
         for (po, simulation) in ops_with_simulations {
             // first process any possible rejections
@@ -1032,6 +1035,22 @@ where
                     context.rejected_ops.push((op.into(), po.op.entity_infos));
                     continue;
                 }
+            }
+
+            // The bundle check (`call_handle_ops`) runs on the latest block, so the EntryPoint
+            // compares `validAfter` with that block's timestamp, which can be behind the current
+            // time used above. Skip an op that isn't valid yet at this proposal's block instead of
+            // letting it fail there with AA22 or AA32 and be removed from the pool.
+            if simulation.valid_time_range.valid_after > block_timestamp {
+                self.emit(BuilderEvent::skipped_op(
+                    self.builder_tag.clone(),
+                    op.hash(),
+                    SkipReason::NotValidAtBlockTimestamp {
+                        valid_after: simulation.valid_time_range.valid_after,
+                        block_timestamp,
+                    },
+                ));
+                continue;
             }
 
             // Re-validate the op's EIP-7702 authorization against current chain
@@ -2952,6 +2971,61 @@ mod tests {
             .await;
             assert!(bundle.ops_per_aggregator.is_empty());
             assert_eq!(bundle.rejected_ops, vec![op]);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_skips_but_not_rejects_op_not_yet_valid_at_block_timestamp() {
+        let block_timestamp = Timestamp::now() - Duration::from_secs(10);
+        for (valid_after, included) in [
+            (block_timestamp + Duration::from_secs(5), false),
+            (block_timestamp, true),
+        ] {
+            let op = default_op();
+            let bundle = mock_make_bundle_at(
+                vec![MockOp {
+                    op: op.clone(),
+                    simulation_result: Box::new(move || {
+                        Ok(SimulationResult {
+                            valid_time_range: ValidTimeRange::new(valid_after, Timestamp::MAX),
+                            ..Default::default()
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                }],
+                vec![],
+                vec![HandleOpsOut::Success],
+                vec![],
+                0,
+                0,
+                false,
+                ExpectedStorage::default(),
+                false,
+                vec![],
+                None,
+                U256::MAX,
+                None,
+                vec![],
+                EntryPointVersion::V0_6,
+                ForkActivation::Never,
+                block_timestamp.seconds_since_epoch(),
+                None,
+            )
+            .await
+            .expect("should make a bundle");
+            assert!(bundle.rejected_ops.is_empty());
+            if included {
+                assert_eq!(
+                    bundle.ops_per_aggregator,
+                    vec![UserOpsPerAggregator {
+                        user_ops: vec![op],
+                        ..Default::default()
+                    }]
+                );
+            } else {
+                assert!(bundle.ops_per_aggregator.is_empty());
+            }
         }
     }
 
