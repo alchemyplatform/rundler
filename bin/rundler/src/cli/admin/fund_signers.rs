@@ -15,9 +15,9 @@ use alloy_primitives::U256;
 use anyhow::Context;
 use clap::Args;
 use rundler_provider::{EvmProvider, Providers};
-use rundler_signer::SigningScheme;
+use rundler_signer::{SigningScheme, mapping::FundingGroup};
 use rundler_task::TaskSpawnerExt;
-use rundler_types::chain::ChainSpec;
+use rundler_types::{EntryPointVersion, chain::ChainSpec};
 
 use crate::cli::signer::SignerArgs;
 
@@ -25,7 +25,7 @@ use crate::cli::signer::SignerArgs;
 pub(super) struct FundSignersArgs {
     /// The number of signers to fund
     #[arg(short, long)]
-    count: Option<usize>,
+    pub(super) count: Option<usize>,
 
     /// Signer arguments
     #[command(flatten)]
@@ -33,7 +33,30 @@ pub(super) struct FundSignersArgs {
 
     /// Broadcast the funding transaction
     #[arg(short, long)]
-    broadcast: bool,
+    pub(super) broadcast: bool,
+
+    /// Mapping layout only, required there: fund the keys a node on these funding groups
+    /// registers, each group from its own funding key, e.g. `b` or `b,c`
+    #[arg(long = "group", value_delimiter = ',')]
+    pub(super) groups: Vec<FundingGroup>,
+
+    /// Mapping layout only: fund only keys of these entry points, e.g. `v0.6,v0.7`
+    #[arg(long = "entry-point", value_delimiter = ',')]
+    pub(super) entry_points: Vec<EntryPointVersion>,
+}
+
+impl FundSignersArgs {
+    /// The flags that only apply to `--signer.layout mapping`.
+    pub(super) fn mapping_only_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if !self.groups.is_empty() {
+            flags.push("--group");
+        }
+        if !self.entry_points.is_empty() {
+            flags.push("--entry-point");
+        }
+        flags
+    }
 }
 
 pub(super) async fn fund_signers(
@@ -42,6 +65,13 @@ pub(super) async fn fund_signers(
     providers: impl Providers + 'static,
     task_spawner: impl TaskSpawnerExt + 'static,
 ) -> anyhow::Result<()> {
+    let mapping_only = args.mapping_only_flags();
+    if !mapping_only.is_empty() {
+        anyhow::bail!(
+            "{}: only supported with --signer.layout mapping",
+            mapping_only.join(", ")
+        );
+    }
     let signing_scheme = args.signer_args.signing_scheme(args.count)?;
     if !signing_scheme.supports_funding() {
         anyhow::bail!("Signing scheme does not support funding");
