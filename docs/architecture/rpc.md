@@ -381,12 +381,44 @@ Response fields:
 - `validUntil`: Unix timestamp (seconds) until which the operation is valid.
 - `validAfter`: Unix timestamp (seconds) after which the operation becomes valid.
 - `pendingBundle`: Information about the pending bundle if status is "pendingBundle".
+- `dropReason`: Only on an "unknown" status, and only when this bundler has a record of dropping the operation. The field is omitted, not `null`, when there is no record, so a response without it is the same as before this field existed.
 
 The `pendingBundle` object contains:
 
 - `txHash`: The transaction hash of the pending bundle.
 - `sentAtBlock`: The block number at which the bundle was sent.
 - `bundlerAddress`: The address of the bundler that sent the bundle.
+
+The `dropReason` object contains:
+
+- `code`: Why the operation was dropped. One of the codes below.
+- `message`: Human-readable detail, for example the entry point revert reason (`AA21 didn't pay prefund`). Omitted when there is none. The text is not stable; match on `code`.
+- `replacedBy`: The hash of the operation that replaced this one. Only set for `replaced`.
+- `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
+- `droppedAtBlock`: The latest block the mempool had processed when the drop was recorded. Omitted if unknown.
+
+| `code`               | Meaning                                                                                                  |
+| -------------------- | -------------------------------------------------------------------------------------------------------- |
+| `replaced`           | Replaced by an operation with the same sender and nonce and higher fees.                                 |
+| `expired`            | The operation's valid time range ended, or it stayed in the mempool longer than the configured maximum. |
+| `rejected`           | The bundle builder rejected it, usually because it failed simulation. `message` has the revert reason.  |
+| `conditionNotMet`    | A storage slot condition the operation depends on was not met.                                           |
+| `staleAuthorization` | The operation's EIP-7702 authorization nonce went stale.                                                 |
+| `entityThrottled`    | An entity the operation uses (paymaster, factory, aggregator) was throttled or banned.                  |
+| `poolFull`           | The mempool reached its size limit and evicted the operation.                                            |
+| `submissionFailed`   | Submitting a bundle with the operation repeatedly failed, or the node rejected it.                       |
+| `cancelled`          | Dropped on request with `rundler_dropLocalUserOperation`.                                                |
+| `other`              | Any other reason. New codes may be added; treat unknown codes as `other`.                                |
+
+A drop is **not terminal**. It means this bundler removed the operation from its mempool and will not bundle it again unless it is resubmitted. A dropped operation can still be mined if:
+
+1. a bundle containing it was already broadcast and is mined later, for example on a slow or stuck sequencer,
+2. a reorg orphans the block that held such a bundle and the transaction is mined again, or
+3. the same operation was also sent to another bundler.
+
+The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`.
+
+Drop records are best effort. They are kept for `--pool.drop_store_ttl_secs` (48 hours by default), in Redis when `--pool.drop_store_redis_uri` is set and in memory otherwise (lost on restart). A record can also be missing if the store was slow or unavailable. A missing `dropReason` does not mean the operation was not dropped.
 
 ```
 # Request
@@ -419,6 +451,13 @@ The `pendingBundle` object contains:
       txHash: "0x...",              // bytes32, pending bundle tx hash
       sentAtBlock: "0x...",         // uint64, block number when bundle was sent
       bundlerAddress: "0x..."       // address, bundler that sent the bundle
+    },
+    dropReason: {                   // omitted unless status is "unknown" and a drop was recorded
+      code: "replaced",             // see the table above
+      message: "replaced by an operation with higher fees", // omitted if none
+      replacedBy: "0x...",          // bytes32, omitted unless code is "replaced"
+      droppedAt: "0x675890a1",      // uint64, unix timestamp (seconds)
+      droppedAtBlock: "0x1922c5a"   // uint64, omitted if unknown
     }
   }
 }
