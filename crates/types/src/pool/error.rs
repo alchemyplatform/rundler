@@ -137,9 +137,9 @@ pub enum PrecheckViolation {
     TotalGasLimitTooHigh(u128, u128),
     /// The state-gas reservoir the operation's preVerificationGas asks for is too large. A max of
     /// 0 means the operation cannot use a reservoir (it is bundler-sponsored or aggregated, or a
-    /// v0.6 operation whose paymaster returns a postOp context).
+    /// v0.6 operation whose paymaster returns a postOp context), which the message says.
     #[display("state-gas reservoir is {0} but must be at most {1}")]
-    ReservoirGasTooHigh(u128, u128),
+    ReservoirGasTooHigh(u128, #[display(with = MaxReservoirGas)] u128),
     /// The verification gas limit of the user operation is too high.
     #[display("verificationGasLimit is {0} but must be at most {1}")]
     VerificationGasLimitTooHigh(u128, u128),
@@ -223,6 +223,24 @@ pub enum PrecheckViolation {
         "bundler-sponsored op's cost with its state-gas reservoir is {0} but its max cost is {1}"
     )]
     OverSponsorshipMaxCost(U256, U256),
+}
+
+/// Formats the max of [`PrecheckViolation::ReservoirGasTooHigh`], with why when it is 0: the
+/// operation cannot use a reservoir at all
+struct MaxReservoirGas;
+
+impl parse_display::DisplayFormat<u128> for MaxReservoirGas {
+    fn write(&self, f: &mut std::fmt::Formatter<'_>, max: &u128) -> std::fmt::Result {
+        if *max == 0 {
+            write!(
+                f,
+                "0 (this operation cannot use one: it is bundler-sponsored or aggregated, or a \
+                 v0.6 operation whose paymaster returns a postOp context)"
+            )
+        } else {
+            write!(f, "{max}")
+        }
+    }
 }
 
 /// All possible simulation violations
@@ -392,5 +410,19 @@ mod tests {
 
         assert_eq!(SimulationViolation::CodeHashChanged.aa_error_code(), None);
         assert_eq!(SimulationViolation::InvalidSignature.aa_error_code(), None);
+    }
+
+    #[test]
+    fn test_reservoir_gas_too_high_says_why_none_is_allowed() {
+        assert_eq!(
+            PrecheckViolation::ReservoirGasTooHigh(5, 3).to_string(),
+            "state-gas reservoir is 5 but must be at most 3"
+        );
+        assert_eq!(
+            PrecheckViolation::ReservoirGasTooHigh(5, 0).to_string(),
+            "state-gas reservoir is 5 but must be at most 0 (this operation cannot use one: it is \
+             bundler-sponsored or aggregated, or a v0.6 operation whose paymaster returns a \
+             postOp context)"
+        );
     }
 }
