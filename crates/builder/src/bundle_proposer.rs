@@ -48,7 +48,7 @@ use rundler_types::{
     chain::{ChainSpec, ForkActivation},
     da::{DAGasBlockData, DAGasData},
     entry_point_metrics::{self, AaErrorStage},
-    pool::{PoolOperation, SimulationViolation},
+    pool::{OpRejection, OpRejectionKind, OpToRemove, PoolOperation, SimulationViolation},
     proxy::SubmissionProxy,
 };
 use rundler_utils::{
@@ -69,6 +69,8 @@ pub(crate) struct Bundle<UO: UserOperation> {
     pub(crate) gas_fees: GasFees,
     pub(crate) expected_storage: ExpectedStorage,
     pub(crate) rejected_ops: Vec<UO>,
+    /// Rejection reasons by op hash. Ops in `rejected_ops` without an entry have no recorded reason.
+    pub(crate) rejections: HashMap<B256, OpRejection>,
     pub(crate) suspect_ops: Vec<UO>,
     pub(crate) entity_updates: Vec<EntityUpdate>,
 }
@@ -81,6 +83,7 @@ impl<UO: UserOperation> Default for Bundle<UO> {
             gas_fees: GasFees::default(),
             expected_storage: ExpectedStorage::default(),
             rejected_ops: Vec::new(),
+            rejections: HashMap::new(),
             suspect_ops: Vec::new(),
             entity_updates: Vec::new(),
         }
@@ -134,8 +137,8 @@ pub(crate) struct BundleData {
     pub(crate) gas_fees: GasFees,
     /// Hashes of operations in the bundle (sender, hash) pairs
     pub(crate) ops: Vec<(Address, B256)>,
-    /// Hashes of rejected operations to remove from pool
-    pub(crate) rejected_op_hashes: Vec<B256>,
+    /// Rejected operations to remove from pool, with their rejection reasons
+    pub(crate) rejected_ops: Vec<OpToRemove>,
     /// Hashes of operations to mark suspect in the pool (ambiguous multi-op
     /// revert - avoids evicting ops that may be innocent)
     pub(crate) suspect_op_hashes: Vec<B256>,
@@ -154,17 +157,17 @@ impl BundleData {
 /// `docs/designs/poison-user-operations.md`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RevertOutcome {
-    /// Op hashes to remove from the pool.
-    pub(crate) to_remove: Vec<B256>,
+    /// Ops to remove from the pool.
+    pub(crate) to_remove: Vec<OpToRemove>,
     /// Op hashes to mark suspect in the pool.
     pub(crate) to_mark_suspect: Vec<B256>,
 }
 
 impl RevertOutcome {
     /// Outcome that removes the given operations.
-    fn remove(to_remove: Vec<B256>) -> Self {
+    fn remove(hashes: Vec<B256>) -> Self {
         Self {
-            to_remove,
+            to_remove: hashes.into_iter().map(OpToRemove::from).collect(),
             ..Self::default()
         }
     }
@@ -407,6 +410,7 @@ where
                     gas_fees: bundle_fees,
                     expected_storage: context.bundle_expected_storage.inner,
                     rejected_ops: context.rejected_ops.iter().map(|po| po.0.clone()).collect(),
+                    rejections: context.rejections,
                     suspect_ops: context.suspect_ops.iter().map(|po| po.0.clone()).collect(),
                     entity_updates: context.entity_updates.into_values().collect(),
                 });
@@ -418,6 +422,7 @@ where
 
         Ok(Bundle {
             rejected_ops: context.rejected_ops.iter().map(|po| po.0.clone()).collect(),
+            rejections: context.rejections,
             suspect_ops: context.suspect_ops.iter().map(|po| po.0.clone()).collect(),
             entity_updates: context.entity_updates.into_values().collect(),
             gas_fees: bundle_fees,
@@ -447,7 +452,17 @@ where
             .iter_ops()
             .map(|op| (op.sender(), op.hash()))
             .collect();
-        let rejected_op_hashes: Vec<_> = bundle.rejected_ops.iter().map(|op| op.hash()).collect();
+        let rejected_ops: Vec<_> = bundle
+            .rejected_ops
+            .iter()
+            .map(|op| {
+                let hash = op.hash();
+                OpToRemove {
+                    hash,
+                    rejection: bundle.rejections.get(&hash).cloned(),
+                }
+            })
+            .collect();
         let suspect_op_hashes: Vec<_> = bundle.suspect_ops.iter().map(|op| op.hash()).collect();
 
         // Build the transaction if bundle is not empty
@@ -470,7 +485,7 @@ where
             expected_storage: bundle.expected_storage,
             gas_fees: bundle.gas_fees,
             ops,
-            rejected_op_hashes,
+            rejected_ops,
             suspect_op_hashes,
             entity_updates: bundle.entity_updates,
         })
@@ -566,15 +581,21 @@ where
             Some(HandleOpsOut::Success) => {
                 anyhow::bail!("handle ops returned success");
             }
-            Some(HandleOpsOut::FailedOp(index, _)) => {
+            Some(HandleOpsOut::FailedOp(index, message)) => {
                 warn!("removing op from pool for reverted bundle op index {index:?}");
-                Ok(RevertOutcome::remove(
-                    ops.iter()
+                let rejection = OpRejection::new(
+                    OpRejectionKind::FailedInBundle,
+                    format!("bundle reverted onchain: {message}"),
+                );
+                Ok(RevertOutcome {
+                    to_remove: ops
+                        .iter()
                         .flat_map(|ops| ops.user_ops.iter())
                         .nth(index)
-                        .map(|op| vec![op.hash()])
+                        .map(|op| vec![OpToRemove::rejected(op.hash(), rejection)])
                         .unwrap_or_default(),
-                ))
+                    ..RevertOutcome::default()
+                })
             }
             Some(HandleOpsOut::SignatureValidationFailed(aggregator)) => {
                 warn!(
@@ -987,13 +1008,13 @@ where
                             code,
                         );
                     }
-                    self.emit(BuilderEvent::rejected_op(
-                        self.builder_tag.clone(),
+                    self.emit_rejected_op(
+                        &mut context,
                         op.hash(),
                         OpRejectionReason::FailedRevalidation {
                             error: error.clone(),
                         },
-                    ));
+                    );
                     if let SimulationError {
                         violation_error: ViolationError::Violations(violations),
                         entity_infos,
@@ -1012,26 +1033,26 @@ where
                 .valid_time_range
                 .contains(Timestamp::now(), TIME_RANGE_BUFFER)
             {
-                self.emit(BuilderEvent::rejected_op(
-                    self.builder_tag.clone(),
+                self.emit_rejected_op(
+                    &mut context,
                     op.hash(),
                     OpRejectionReason::InvalidTimeRange {
                         valid_range: simulation.valid_time_range,
                     },
-                ));
+                );
                 context.rejected_ops.push((op.into(), po.op.entity_infos));
                 continue;
             } else if let Some(bundler_sponsorship) = &po.op.perms.bundler_sponsorship {
                 let valid_time_range =
                     ValidTimeRange::from_genesis(bundler_sponsorship.valid_until.into());
                 if !valid_time_range.contains(Timestamp::now(), TIME_RANGE_BUFFER) {
-                    self.emit(BuilderEvent::rejected_op(
-                        self.builder_tag.clone(),
+                    self.emit_rejected_op(
+                        &mut context,
                         op.hash(),
                         OpRejectionReason::InvalidTimeRange {
                             valid_range: valid_time_range,
                         },
-                    ));
+                    );
                     context.rejected_ops.push((op.into(), po.op.entity_infos));
                     continue;
                 }
@@ -1062,14 +1083,14 @@ where
                 && auth.nonce != state.transaction_count
                 && state.delegate != Some(auth.address)
             {
-                self.emit(BuilderEvent::rejected_op(
-                    self.builder_tag.clone(),
+                self.emit_rejected_op(
+                    &mut context,
                     op.hash(),
                     OpRejectionReason::StaleEip7702Auth {
                         chain_nonce: state.transaction_count,
                         auth_nonce: auth.nonce,
                     },
-                ));
+                );
                 self.metrics.stale_eip7702_auth_rejections.increment(1);
                 context.rejected_ops.push((op.into(), po.op.entity_infos));
                 continue;
@@ -1236,11 +1257,7 @@ where
         // op up by hash at the time it is rejected.
         for (hash, reason) in to_reject {
             if self.reject_hash(context, hash).await {
-                self.emit(BuilderEvent::rejected_op(
-                    self.builder_tag.clone(),
-                    hash,
-                    OpRejectionReason::ConditionNotMet(reason),
-                ));
+                self.emit_rejected_op(context, hash, OpRejectionReason::ConditionNotMet(reason));
             }
         }
     }
@@ -1452,13 +1469,14 @@ where
                     *self.ep_providers.entry_point().address(),
                     AaErrorCode::from_message(&message),
                 );
-                self.emit(BuilderEvent::rejected_op(
-                    self.builder_tag.clone(),
-                    context.get_op_at(index)?.op.hash(),
+                let rejected_hash = context.get_op_at(index)?.op.hash();
+                self.emit_rejected_op(
+                    context,
+                    rejected_hash,
                     OpRejectionReason::FailedInBundle {
                         message: Arc::new(message.clone()),
                     },
-                ));
+                );
                 self.process_failed_op(context, index, message).await?;
                 Ok(None)
             }
@@ -1857,13 +1875,14 @@ where
 
         // iterate in reverse so that we can remove ops without affecting the index of the next op to remove
         for index in to_remove.into_iter().rev() {
-            self.emit(BuilderEvent::rejected_op(
-                self.builder_tag.clone(),
-                context.get_op_at(index)?.op.hash(),
+            let rejected_hash = context.get_op_at(index)?.op.hash();
+            self.emit_rejected_op(
+                context,
+                rejected_hash,
                 OpRejectionReason::FailedInBundle {
                     message: Arc::new("post op reverted leading to entry point revert".to_owned()),
                 },
-            ));
+            );
             self.reject_index(context, index, true).await;
         }
 
@@ -2035,6 +2054,21 @@ where
             event,
         });
     }
+
+    /// Emits the rejection event and keeps the reason to pass to the pool if the op is removed
+    fn emit_rejected_op(
+        &self,
+        context: &mut ProposalContext<EP::UO>,
+        hash: B256,
+        reason: OpRejectionReason,
+    ) {
+        context.rejections.insert(hash, reason.to_op_rejection());
+        self.emit(BuilderEvent::rejected_op(
+            self.builder_tag.clone(),
+            hash,
+            reason,
+        ));
+    }
 }
 
 // Type erasure for the bundle proposer providers
@@ -2125,6 +2159,8 @@ struct ProposalContext<UO> {
     sender_eoa: Address,
     groups_by_aggregator: LinkedHashMap<Address, AggregatorGroup<UO>>,
     rejected_ops: Vec<(UO, EntityInfos)>,
+    // Builder rejection reasons by op hash, passed to the pool for ops in `rejected_ops`
+    rejections: HashMap<B256, OpRejection>,
     suspect_ops: Vec<(UO, EntityInfos)>,
     // This is a BTreeMap so that the conversion to a Vec<EntityUpdate> is deterministic, mainly for tests
     entity_updates: BTreeMap<Address, EntityUpdate>,
@@ -2152,6 +2188,7 @@ impl<UO: UserOperation> ProposalContext<UO> {
             sender_eoa,
             groups_by_aggregator: LinkedHashMap::<Address, AggregatorGroup<UO>>::new(),
             rejected_ops: Vec::<(UO, EntityInfos)>::new(),
+            rejections: HashMap::new(),
             suspect_ops: Vec::<(UO, EntityInfos)>::new(),
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -2906,6 +2943,10 @@ mod tests {
         }])
         .await;
         assert!(bundle.ops_per_aggregator.is_empty());
+        assert_eq!(
+            bundle.rejections.get(&op.hash()).map(|r| r.kind),
+            Some(OpRejectionKind::FailedRevalidation)
+        );
         assert_eq!(bundle.rejected_ops, vec![op]);
     }
 
@@ -4063,6 +4104,13 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(
+            bundle.rejections.get(&op1.hash()),
+            Some(&OpRejection::new(
+                OpRejectionKind::FailedInBundle,
+                "AA30: reject paymaster"
+            ))
+        );
         assert_eq!(bundle.rejected_ops, vec![op1, op2, op4, op5]);
         assert_eq!(
             bundle.ops_per_aggregator,
@@ -4535,6 +4583,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -4591,6 +4640,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -4630,6 +4680,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -4763,6 +4814,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -4966,6 +5018,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator: groups_without_authorization,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -4990,6 +5043,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator: groups_with_authorization,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -5036,6 +5090,7 @@ mod tests {
             sender_eoa: Address::ZERO,
             groups_by_aggregator: groups,
             rejected_ops: vec![],
+            rejections: HashMap::new(),
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
@@ -7654,7 +7709,7 @@ mod tests {
         assert_eq!(
             RevertOutcome::unattributed(vec![hash]),
             RevertOutcome {
-                to_remove: vec![hash],
+                to_remove: vec![hash.into()],
                 to_mark_suspect: vec![],
             }
         );

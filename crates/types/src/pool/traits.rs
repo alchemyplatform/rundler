@@ -17,6 +17,7 @@ use alloy_primitives::{Address, B256, U256};
 use futures_util::Stream;
 
 use super::{
+    drop::{DroppedOp, OpToRemove},
     error::PoolError,
     types::{
         NewHead, PaymasterMetadata, PoolOperation, PoolOperationStatus, Reputation,
@@ -131,8 +132,8 @@ pub trait Pool: Send + Sync {
     /// Get an operation from the pool by id
     async fn get_op_by_id(&self, id: UserOperationId) -> PoolResult<Option<PoolOperation>>;
 
-    /// Remove operations from the pool by hash
-    async fn remove_ops(&self, entry_point: Address, ops: Vec<B256>) -> PoolResult<()>;
+    /// Remove operations from the pool by hash, each with an optional builder rejection reason
+    async fn remove_ops(&self, entry_point: Address, ops: Vec<OpToRemove>) -> PoolResult<()>;
 
     /// Remove an operation from the pool by id
     async fn remove_op_by_id(
@@ -158,6 +159,12 @@ pub trait Pool: Send + Sync {
 
     /// Get extended status for a user operation
     async fn get_op_status(&self, hash: B256) -> PoolResult<Option<PoolOperationStatus>>;
+
+    /// Get the record of an operation that was dropped from the pool without being mined.
+    ///
+    /// Best effort: returns `None` when there is no record, and also when the
+    /// drop store could not be read in time.
+    async fn get_dropped_op(&self, hash: B256) -> PoolResult<Option<DroppedOp>>;
 
     /// Update operations associated with entities from the pool
     async fn update_entities(
@@ -285,7 +292,7 @@ mockall::mock! {
         ) -> PoolResult<Vec<PoolOperation>>;
         async fn get_op_by_hash(&self, hash: B256) -> PoolResult<Option<PoolOperation>>;
         async fn get_op_by_id(&self, id: UserOperationId) -> PoolResult<Option<PoolOperation>>;
-        async fn remove_ops(&self, entry_point: Address, ops: Vec<B256>) -> PoolResult<()>;
+        async fn remove_ops(&self, entry_point: Address, ops: Vec<OpToRemove>) -> PoolResult<()>;
         async fn remove_op_by_id(
             &self,
             entry_point: Address,
@@ -349,5 +356,6 @@ mockall::mock! {
             uo_hashes: Vec<B256>,
         ) -> PoolResult<()>;
         async fn get_op_status(&self, hash: B256) -> PoolResult<Option<PoolOperationStatus>>;
+        async fn get_dropped_op(&self, hash: B256) -> PoolResult<Option<DroppedOp>>;
     }
 }

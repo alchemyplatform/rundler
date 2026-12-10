@@ -25,9 +25,9 @@ use rundler_types::{
     EntityUpdate, UserOperationId, UserOperationPermissions, UserOperationVariant,
     chain::ChainSpec,
     pool::{
-        BundleOutcome, NewHead, PaymasterMetadata, Pool, PoolError, PoolOperation,
-        PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation, ReputationStatus,
-        StakeStatus,
+        BundleOutcome, DroppedOp, NewHead, OpToRemove, PaymasterMetadata, Pool, PoolError,
+        PoolOperation, PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation,
+        ReputationStatus, StakeStatus,
     },
 };
 use rundler_utils::retry::{self, UnlimitedRetryOpts};
@@ -364,13 +364,15 @@ impl Pool for RemotePoolClient {
         }
     }
 
-    async fn remove_ops(&self, entry_point: Address, ops: Vec<B256>) -> PoolResult<()> {
+    async fn remove_ops(&self, entry_point: Address, ops: Vec<OpToRemove>) -> PoolResult<()> {
+        let (hashes, rejections) = protos::split_ops_to_remove(ops);
         let res = self
             .op_pool_client
             .clone()
             .remove_ops(RemoveOpsRequest {
                 entry_point: entry_point.to_vec(),
-                hashes: ops.into_iter().map(|h| h.to_proto_bytes()).collect(),
+                hashes,
+                rejections,
             })
             .await
             .map_err(anyhow::Error::from)?
@@ -774,6 +776,34 @@ impl Pool for RemotePoolClient {
                 })
                 .transpose(),
             Some(protos::get_op_status_response::Result::Failure(f)) => Err(f.try_into()?),
+            None => Err(PoolError::Other(anyhow::anyhow!(
+                "should have received result from op pool"
+            )))?,
+        }
+    }
+
+    async fn get_dropped_op(&self, hash: B256) -> PoolResult<Option<DroppedOp>> {
+        let res = self
+            .op_pool_client
+            .clone()
+            .get_dropped_op(protos::GetDroppedOpRequest {
+                hash: hash.to_proto_bytes(),
+            })
+            .await
+            .map_err(anyhow::Error::from)?
+            .into_inner()
+            .result;
+
+        match res {
+            Some(protos::get_dropped_op_response::Result::Success(s)) => s
+                .dropped_op
+                .map(|op| {
+                    DroppedOp::try_from(op)
+                        .context("should convert proto dropped op")
+                        .map_err(PoolError::from)
+                })
+                .transpose(),
+            Some(protos::get_dropped_op_response::Result::Failure(f)) => Err(f.try_into()?),
             None => Err(PoolError::Other(anyhow::anyhow!(
                 "should have received result from op pool"
             )))?,

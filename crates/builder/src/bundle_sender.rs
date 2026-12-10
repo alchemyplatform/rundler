@@ -30,7 +30,7 @@ use rundler_types::{
     EntryPointVersion, UserOperation,
     builder::BundlingMode,
     chain::ChainSpec,
-    pool::{AddressUpdate, BundleOutcome, NewHead, Pool},
+    pool::{AddressUpdate, BundleOutcome, NewHead, OpToRemove, Pool},
 };
 use rundler_utils::{emit::WithEntryPoint, eth};
 use tokio::{
@@ -1085,12 +1085,12 @@ where
     ) -> anyhow::Result<SendBundleAttemptResult> {
         // Handle rejected ops and entity updates
         let remove_ops_future = async {
-            if bundle_data.rejected_op_hashes.is_empty() {
+            if bundle_data.rejected_ops.is_empty() {
                 return;
             }
             let result = self
                 .pool
-                .remove_ops(entry_point, bundle_data.rejected_op_hashes.clone())
+                .remove_ops(entry_point, bundle_data.rejected_ops.clone())
                 .await;
             if let Err(error) = result {
                 error!("Failed to remove rejected ops from pool: {error}");
@@ -1124,13 +1124,13 @@ where
 
         // Check if bundle is empty
         if bundle_data.is_empty() {
-            if !bundle_data.rejected_op_hashes.is_empty()
+            if !bundle_data.rejected_ops.is_empty()
                 || !bundle_data.suspect_op_hashes.is_empty()
                 || !bundle_data.entity_updates.is_empty()
             {
                 info!(
                     "Empty bundle with {} rejected ops, {} suspect ops, and {} rejected entities.",
-                    bundle_data.rejected_op_hashes.len(),
+                    bundle_data.rejected_ops.len(),
                     bundle_data.suspect_op_hashes.len(),
                     bundle_data.entity_updates.len()
                 );
@@ -1152,7 +1152,7 @@ where
         let gas_fees = bundle_data.gas_fees;
         let ops = bundle_data.ops;
 
-        let num_rejected = bundle_data.rejected_op_hashes.len();
+        let num_rejected = bundle_data.rejected_ops.len();
         let num_suspect = bundle_data.suspect_op_hashes.len();
         let num_updated_entities = bundle_data.entity_updates.len();
         info!(
@@ -1334,10 +1334,10 @@ where
     async fn remove_ops_from_pool_by_hash(
         &self,
         ep_address: Address,
-        hashes: Vec<B256>,
+        ops: Vec<OpToRemove>,
     ) -> anyhow::Result<()> {
         self.pool
-            .remove_ops(ep_address, hashes)
+            .remove_ops(ep_address, ops)
             .await
             .context("builder should remove rejected ops from pool")
     }
@@ -3827,7 +3827,7 @@ mod tests {
         mock_proposer_t.expect_process_revert().returning(move |_| {
             Box::pin(async move {
                 Ok(RevertOutcome {
-                    to_remove: vec![removed],
+                    to_remove: vec![removed.into()],
                     to_mark_suspect: vec![suspect_a, suspect_b],
                 })
             })
@@ -3844,7 +3844,7 @@ mod tests {
             .returning(|_, _, _, _| Ok(()));
         mock_pool
             .expect_remove_ops()
-            .withf(move |_, ops| ops == &[removed])
+            .withf(move |_, ops| ops == &[OpToRemove::from(removed)])
             .times(1)
             .returning(|_, _| Ok(()));
 
@@ -4063,7 +4063,7 @@ mod tests {
             expected_storage: Default::default(),
             gas_fees: GasFees::default(),
             ops,
-            rejected_op_hashes: vec![],
+            rejected_ops: vec![],
             suspect_op_hashes: vec![],
             entity_updates: vec![],
         }

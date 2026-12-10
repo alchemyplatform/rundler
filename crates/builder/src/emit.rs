@@ -15,8 +15,11 @@ use std::{fmt::Display, sync::Arc};
 
 use alloy_primitives::{Address, B256, U256};
 use rundler_provider::TransactionRequest;
-use rundler_sim::SimulationError;
-use rundler_types::{GasFees, Timestamp, ValidTimeRange};
+use rundler_sim::{SimulationError, ViolationError};
+use rundler_types::{
+    GasFees, Timestamp, ValidTimeRange,
+    pool::{OpRejection, OpRejectionKind},
+};
 use rundler_utils::strs;
 
 /// Builder event
@@ -232,6 +235,56 @@ pub enum OpRejectionReason {
     StaleEip7702Auth { chain_nonce: u64, auth_nonce: u64 },
 }
 
+impl OpRejectionReason {
+    /// Converts to the reason passed to the pool when the op is removed
+    pub(crate) fn to_op_rejection(&self) -> OpRejection {
+        match self {
+            OpRejectionReason::FailedRevalidation { error } => OpRejection::new(
+                OpRejectionKind::FailedRevalidation,
+                simulation_error_message(error),
+            ),
+            OpRejectionReason::FailedInBundle { message } => {
+                OpRejection::new(OpRejectionKind::FailedInBundle, message.as_str())
+            }
+            OpRejectionReason::ConditionNotMet(reason) => OpRejection::new(
+                OpRejectionKind::ConditionNotMet,
+                format!(
+                    "storage slot {:?} of {:?} is {:?}, expected {:?}",
+                    reason.slot, reason.address, reason.actual, reason.expected
+                ),
+            ),
+            OpRejectionReason::InvalidTimeRange { valid_range } => OpRejection::new(
+                OpRejectionKind::InvalidTimeRange,
+                format!(
+                    "outside valid time range: valid after {} until {} (unix seconds)",
+                    valid_range.valid_after.seconds_since_epoch(),
+                    valid_range.valid_until.seconds_since_epoch()
+                ),
+            ),
+            OpRejectionReason::StaleEip7702Auth {
+                chain_nonce,
+                auth_nonce,
+            } => OpRejection::new(
+                OpRejectionKind::StaleEip7702Auth,
+                format!(
+                    "EIP-7702 authorization nonce {auth_nonce} does not match account nonce {chain_nonce}"
+                ),
+            ),
+        }
+    }
+}
+
+fn simulation_error_message(error: &SimulationError) -> String {
+    match &error.violation_error {
+        ViolationError::Violations(violations) => violations
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("; "),
+        ViolationError::Other(error) => error.to_string(),
+    }
+}
+
 /// Reason for a condition not being met
 #[derive(Clone, Debug)]
 pub struct ConditionNotMetReason {
@@ -347,5 +400,33 @@ impl Display for BuilderEvent {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rundler_types::{ValidationRevert, pool::SimulationViolation};
+
+    use super::*;
+
+    #[test]
+    fn revalidation_rejection_keeps_entry_point_revert_text() {
+        let reason = OpRejectionReason::FailedRevalidation {
+            error: SimulationError {
+                violation_error: ViolationError::Violations(vec![
+                    SimulationViolation::ValidationRevert(ValidationRevert::EntryPoint(
+                        "AA21 didn't pay prefund".to_string(),
+                    )),
+                ]),
+                entity_infos: None,
+            },
+        };
+        let rejection = reason.to_op_rejection();
+        assert_eq!(rejection.kind, OpRejectionKind::FailedRevalidation);
+        assert!(
+            rejection.message.contains("AA21 didn't pay prefund"),
+            "{}",
+            rejection.message
+        );
     }
 }

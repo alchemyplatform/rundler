@@ -41,20 +41,22 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use tonic::{Request, Response, Result, Status, transport::Server};
 
 use super::protos::{
-    AddOpRequest, AddOpResponse, AddOpSuccess, AdminSetTrackingRequest, AdminSetTrackingResponse,
-    AdminSetTrackingSuccess, BundleOutcome, DebugClearStateRequest, DebugClearStateResponse,
-    DebugClearStateSuccess, DebugDumpMempoolRequest, DebugDumpMempoolResponse,
-    DebugDumpMempoolSuccess, DebugDumpPaymasterBalancesRequest, DebugDumpPaymasterBalancesResponse,
-    DebugDumpPaymasterBalancesSuccess, DebugDumpReputationRequest, DebugDumpReputationResponse,
-    DebugDumpReputationSuccess, DebugSetReputationRequest, DebugSetReputationResponse,
-    DebugSetReputationSuccess, GetOpByHashRequest, GetOpByHashResponse, GetOpByHashSuccess,
-    GetOpByIdRequest, GetOpByIdResponse, GetOpByIdSuccess, GetOpStatusRequest, GetOpStatusResponse,
-    GetOpStatusSuccess, GetOpsByHashesRequest, GetOpsByHashesResponse, GetOpsByHashesSuccess,
-    GetOpsRequest, GetOpsResponse, GetOpsSuccess, GetOpsSummariesRequest, GetOpsSummariesResponse,
-    GetOpsSummariesSuccess, GetReputationStatusRequest, GetReputationStatusResponse,
-    GetReputationStatusSuccess, GetStakeStatusRequest, GetStakeStatusResponse,
-    GetStakeStatusSuccess, GetSupportedEntryPointsRequest, GetSupportedEntryPointsResponse,
-    MempoolOp, NotifyPendingBundleRequest, NotifyPendingBundleResponse, NotifyPendingBundleSuccess,
+    self, AddOpRequest, AddOpResponse, AddOpSuccess, AdminSetTrackingRequest,
+    AdminSetTrackingResponse, AdminSetTrackingSuccess, BundleOutcome, DebugClearStateRequest,
+    DebugClearStateResponse, DebugClearStateSuccess, DebugDumpMempoolRequest,
+    DebugDumpMempoolResponse, DebugDumpMempoolSuccess, DebugDumpPaymasterBalancesRequest,
+    DebugDumpPaymasterBalancesResponse, DebugDumpPaymasterBalancesSuccess,
+    DebugDumpReputationRequest, DebugDumpReputationResponse, DebugDumpReputationSuccess,
+    DebugSetReputationRequest, DebugSetReputationResponse, DebugSetReputationSuccess,
+    GetDroppedOpRequest, GetDroppedOpResponse, GetDroppedOpSuccess, GetOpByHashRequest,
+    GetOpByHashResponse, GetOpByHashSuccess, GetOpByIdRequest, GetOpByIdResponse, GetOpByIdSuccess,
+    GetOpStatusRequest, GetOpStatusResponse, GetOpStatusSuccess, GetOpsByHashesRequest,
+    GetOpsByHashesResponse, GetOpsByHashesSuccess, GetOpsRequest, GetOpsResponse, GetOpsSuccess,
+    GetOpsSummariesRequest, GetOpsSummariesResponse, GetOpsSummariesSuccess,
+    GetReputationStatusRequest, GetReputationStatusResponse, GetReputationStatusSuccess,
+    GetStakeStatusRequest, GetStakeStatusResponse, GetStakeStatusSuccess,
+    GetSupportedEntryPointsRequest, GetSupportedEntryPointsResponse, MempoolOp,
+    NotifyPendingBundleRequest, NotifyPendingBundleResponse, NotifyPendingBundleSuccess,
     OP_POOL_FILE_DESCRIPTOR_SET, PoolOperationStatus, PoolOperationSummary, RemoveOpByIdRequest,
     RemoveOpByIdResponse, RemoveOpByIdSuccess, RemoveOpsRequest, RemoveOpsResponse,
     RemoveOpsSuccess, ReportBundleOutcomeRequest, ReportBundleOutcomeResponse,
@@ -63,8 +65,8 @@ use super::protos::{
     UpdateEntitiesSuccess, add_op_response, admin_set_tracking_response,
     debug_clear_state_response, debug_dump_mempool_response,
     debug_dump_paymaster_balances_response, debug_dump_reputation_response,
-    debug_set_reputation_response, get_op_by_hash_response, get_op_by_id_response,
-    get_op_status_response, get_ops_by_hashes_response, get_ops_response,
+    debug_set_reputation_response, get_dropped_op_response, get_op_by_hash_response,
+    get_op_by_id_response, get_op_status_response, get_ops_by_hashes_response, get_ops_response,
     get_ops_summaries_response, get_reputation_status_response, get_stake_status_response,
     notify_pending_bundle_response,
     op_pool_server::{OpPool, OpPoolServer},
@@ -358,7 +360,8 @@ impl OpPool for OpPoolImpl {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let resp = match self.local_pool.remove_ops(ep, hashes).await {
+        let ops = protos::join_ops_to_remove(hashes, req.rejections);
+        let resp = match self.local_pool.remove_ops(ep, ops).await {
             Ok(_) => RemoveOpsResponse {
                 result: Some(remove_ops_response::Result::Success(RemoveOpsSuccess {})),
             },
@@ -808,6 +811,30 @@ impl OpPool for OpPoolImpl {
             },
             Err(error) => GetOpStatusResponse {
                 result: Some(get_op_status_response::Result::Failure(error.into())),
+            },
+        };
+
+        Ok(Response::new(resp))
+    }
+
+    async fn get_dropped_op(
+        &self,
+        request: Request<GetDroppedOpRequest>,
+    ) -> Result<Response<GetDroppedOpResponse>> {
+        let req = request.into_inner();
+        let hash: B256 = from_bytes(&req.hash)
+            .map_err(|e| Status::invalid_argument(format!("Invalid hash: {e}")))?;
+
+        let resp = match self.local_pool.get_dropped_op(hash).await {
+            Ok(op) => GetDroppedOpResponse {
+                result: Some(get_dropped_op_response::Result::Success(
+                    GetDroppedOpSuccess {
+                        dropped_op: op.as_ref().map(protos::DroppedOp::from),
+                    },
+                )),
+            },
+            Err(error) => GetDroppedOpResponse {
+                result: Some(get_dropped_op_response::Result::Failure(error.into())),
             },
         };
 

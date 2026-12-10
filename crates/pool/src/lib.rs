@@ -21,6 +21,11 @@
 
 mod chain;
 
+mod drop_store;
+pub use drop_store::{
+    DROP_STORE_READ_TIMEOUT, DropStore, InMemoryDropStore, RedisDropStore, new_drop_store,
+};
+
 mod emit;
 pub use emit::OpPoolEvent as PoolEvent;
 

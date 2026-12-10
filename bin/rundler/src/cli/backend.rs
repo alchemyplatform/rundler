@@ -17,7 +17,7 @@
 
 use clap::Args;
 use rundler_builder::{BuilderEvent, BuilderTask, LocalBuilderBuilder};
-use rundler_pool::{LocalPoolBuilder, PoolEvent, PoolTask};
+use rundler_pool::{PoolEvent, PoolTask};
 use rundler_provider::Providers;
 use rundler_sim::MempoolConfigs;
 use rundler_task::{TaskSpawnerExt, server::format_socket_addr};
@@ -32,7 +32,6 @@ use super::{
 };
 
 const REQUEST_CHANNEL_CAPACITY: usize = 1024;
-const BLOCK_CHANNEL_CAPACITY: usize = 1024;
 
 /// CLI options for the Backend command (pool + builder with gRPC)
 #[derive(Debug, Args)]
@@ -119,7 +118,7 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
         )),
     );
 
-    let pool_builder = LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY);
+    let pool_builder = pool_args.local_pool_builder(chain_spec.id)?;
     let pool_handle = pool_builder.get_handle();
 
     let signer_manager = rundler_signer::new_signer_manager(

@@ -31,8 +31,8 @@ use rundler_types::{
     aggregator::SignatureAggregatorError,
     entry_point_metrics::{self, AaErrorStage},
     pool::{
-        BundleOutcome, MempoolError, PaymasterMetadata, PoolOperation, PoolOperationStatus,
-        Reputation, ReputationStatus, StakeStatus,
+        BundleOutcome, MempoolError, OpToRemove, PaymasterMetadata, PoolOperation,
+        PoolOperationStatus, Reputation, ReputationStatus, StakeStatus,
     },
 };
 use rundler_utils::{emit::WithEntryPoint, guard_timer::CustomTimerGuard};
@@ -901,8 +901,20 @@ where
         Ok(hash)
     }
 
-    fn remove_operations(&self, hashes: &[B256]) {
-        self.remove_operations_with_reason(hashes, OpRemovalReason::Requested);
+    fn remove_operations(&self, ops: &[OpToRemove]) {
+        let mut requested = vec![];
+        for op in ops {
+            match &op.rejection {
+                Some(rejection) => self.remove_operations_with_reason(
+                    &[op.hash],
+                    OpRemovalReason::Rejected {
+                        rejection: rejection.clone(),
+                    },
+                ),
+                None => requested.push(op.hash),
+            }
+        }
+        self.remove_operations_with_reason(&requested, OpRemovalReason::Requested);
     }
 
     fn get_op_by_id(&self, id: &UserOperationId) -> Option<Arc<PoolOperation>> {
@@ -943,7 +955,7 @@ where
 
         self.emit(OpPoolEvent::RemovedOp {
             op_hash: hash,
-            reason: OpRemovalReason::Requested,
+            reason: OpRemovalReason::Cancelled,
         });
         Ok(Some(hash))
     }
@@ -1274,8 +1286,76 @@ mod tests {
             .await
             .unwrap();
         check_ops(pool.best_operations(1, None).unwrap(), uos);
-        pool.remove_operations(&[hash]);
+        pool.remove_operations(&[hash.into()]);
         assert_eq!(pool.best_operations(1, None).unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn remove_ops_emits_rejection_reason() {
+        use rundler_types::pool::{OpRejection, OpRejectionKind};
+
+        let ops = vec![
+            create_op(Address::random(), 0, 3, None),
+            create_op(Address::random(), 0, 2, None),
+        ];
+        let uos = ops.iter().map(|op| op.op.clone()).collect::<Vec<_>>();
+        let pool = create_pool(ops);
+        let mut events = pool.event_sender.subscribe();
+
+        let mut hashes = vec![];
+        for op in &uos {
+            hashes.push(
+                pool.add_operation(OperationOrigin::Local, op.clone(), default_perms())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let rejection =
+            OpRejection::new(OpRejectionKind::FailedInBundle, "AA21 didn't pay prefund");
+        pool.remove_operations(&[
+            OpToRemove::rejected(hashes[0], rejection.clone()),
+            hashes[1].into(),
+        ]);
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let OpPoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![
+                (hashes[0], OpRemovalReason::Rejected { rejection }),
+                (hashes[1], OpRemovalReason::Requested),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_op_by_id_emits_cancelled() {
+        let op = create_op(Address::random(), 0, 0, None);
+        let uo = op.op.clone();
+        let pool = create_pool(vec![op]);
+        let mut events = pool.event_sender.subscribe();
+        let hash = pool
+            .add_operation(OperationOrigin::Local, uo.clone(), default_perms())
+            .await
+            .unwrap();
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 11,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(pool.remove_op_by_id(&uo.id()).unwrap(), Some(hash));
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let OpPoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(removed, vec![(hash, OpRemovalReason::Cancelled)]);
     }
 
     #[tokio::test]
@@ -1297,7 +1377,7 @@ mod tests {
             hashes.push(hash);
         }
         check_ops(pool.best_operations(3, None).unwrap(), uos);
-        pool.remove_operations(&hashes);
+        pool.remove_operations(&hashes.into_iter().map(OpToRemove::from).collect::<Vec<_>>());
         assert_eq!(pool.best_operations(3, None).unwrap(), vec![]);
     }
 

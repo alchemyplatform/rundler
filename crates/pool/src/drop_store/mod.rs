@@ -1,0 +1,196 @@
+// This file is part of Rundler.
+//
+// Rundler is free software: you can redistribute it and/or modify it under the
+// terms of the GNU Lesser General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later version.
+//
+// Rundler is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along with Rundler.
+// If not, see https://www.gnu.org/licenses/.
+
+//! Records why user operations were dropped from the pool without being mined.
+//!
+//! Records are best effort. The pool never waits on the store: a recorder task
+//! reads pool events and queues writes for a background writer, and reads are
+//! bounded by a short timeout.
+
+use std::{sync::Arc, time::Duration};
+
+use alloy_primitives::B256;
+use async_trait::async_trait;
+use metrics::Counter;
+use metrics_derive::Metrics;
+use rundler_types::pool::DroppedOp;
+
+mod memory;
+pub use memory::InMemoryDropStore;
+
+mod recorder;
+pub(crate) use recorder::{DROP_STORE_WRITE_QUEUE_CAPACITY, DropRecorder};
+
+mod redis;
+pub use redis::RedisDropStore;
+
+/// Maximum time a status lookup waits on the drop store
+pub const DROP_STORE_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Maximum number of records kept by the in-memory store
+pub(crate) const IN_MEMORY_DROP_STORE_MAX_ENTRIES: usize = 100_000;
+
+/// Store of dropped user operation records, keyed by user operation hash
+#[async_trait]
+pub trait DropStore: Send + Sync + 'static {
+    /// Records a dropped operation, replacing any existing record for the hash
+    async fn record(&self, hash: B256, op: DroppedOp) -> anyhow::Result<()>;
+
+    /// Gets the record for a hash, if there is one and it has not expired
+    async fn get(&self, hash: B256) -> anyhow::Result<Option<DroppedOp>>;
+
+    /// Deletes the record for a hash, if there is one
+    async fn delete(&self, hash: B256) -> anyhow::Result<()>;
+}
+
+/// Creates the drop store: Redis when `redis_uri` is non-empty, in-memory otherwise.
+///
+/// Does not connect to Redis; the connection is made on first use, so an
+/// unreachable Redis does not stop the pool from starting.
+pub fn new_drop_store(
+    redis_uri: &str,
+    chain_id: u64,
+    ttl: Duration,
+) -> anyhow::Result<Arc<dyn DropStore>> {
+    if redis_uri.is_empty() {
+        Ok(Arc::new(InMemoryDropStore::new(
+            ttl,
+            IN_MEMORY_DROP_STORE_MAX_ENTRIES,
+        )))
+    } else {
+        Ok(Arc::new(RedisDropStore::new(redis_uri, chain_id, ttl)?))
+    }
+}
+
+#[derive(Metrics, Clone)]
+#[metrics(scope = "op_pool_drop_store")]
+struct DropStoreReadMetrics {
+    #[metric(describe = "the number of drop store reads that found a record.")]
+    read_hits: Counter,
+    #[metric(describe = "the number of drop store reads that found no record.")]
+    read_misses: Counter,
+    #[metric(describe = "the number of drop store reads that failed or timed out.")]
+    read_errors: Counter,
+}
+
+/// Reads from a drop store with a timeout, treating failures as a miss
+#[derive(Clone)]
+pub(crate) struct DropStoreReader {
+    store: Arc<dyn DropStore>,
+    timeout: Duration,
+    metrics: DropStoreReadMetrics,
+}
+
+impl std::fmt::Debug for DropStoreReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DropStoreReader")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DropStoreReader {
+    pub(crate) fn new(store: Arc<dyn DropStore>, timeout: Duration) -> Self {
+        Self {
+            store,
+            timeout,
+            metrics: DropStoreReadMetrics::default(),
+        }
+    }
+
+    pub(crate) fn store(&self) -> &Arc<dyn DropStore> {
+        &self.store
+    }
+
+    /// Returns `None` on a miss, an error, or a timeout
+    pub(crate) async fn get(&self, hash: B256) -> Option<DroppedOp> {
+        match tokio::time::timeout(self.timeout, self.store.get(hash)).await {
+            Ok(Ok(Some(op))) => {
+                self.metrics.read_hits.increment(1);
+                Some(op)
+            }
+            Ok(Ok(None)) => {
+                self.metrics.read_misses.increment(1);
+                None
+            }
+            Ok(Err(error)) => {
+                self.metrics.read_errors.increment(1);
+                tracing::debug!("drop store read failed for {hash:?}: {error:?}");
+                None
+            }
+            Err(_) => {
+                self.metrics.read_errors.increment(1);
+                tracing::debug!("drop store read timed out for {hash:?}");
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Address;
+    use rundler_types::pool::DropReasonCode;
+
+    use super::*;
+
+    struct SlowStore;
+
+    #[async_trait]
+    impl DropStore for SlowStore {
+        async fn record(&self, _hash: B256, _op: DroppedOp) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _hash: B256) -> anyhow::Result<Option<DroppedOp>> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(Some(DroppedOp {
+                code: DropReasonCode::Other,
+                message: None,
+                replaced_by: None,
+                entry_point: Address::ZERO,
+                dropped_at: 0,
+                dropped_at_block: None,
+            }))
+        }
+        async fn delete(&self, _hash: B256) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingStore;
+
+    #[async_trait]
+    impl DropStore for FailingStore {
+        async fn record(&self, _hash: B256, _op: DroppedOp) -> anyhow::Result<()> {
+            anyhow::bail!("down")
+        }
+        async fn get(&self, _hash: B256) -> anyhow::Result<Option<DroppedOp>> {
+            anyhow::bail!("down")
+        }
+        async fn delete(&self, _hash: B256) -> anyhow::Result<()> {
+            anyhow::bail!("down")
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_times_out_as_miss() {
+        let reader = DropStoreReader::new(Arc::new(SlowStore), Duration::from_millis(10));
+        assert_eq!(reader.get(B256::ZERO).await, None);
+    }
+
+    #[tokio::test]
+    async fn reader_error_as_miss() {
+        let reader = DropStoreReader::new(Arc::new(FailingStore), DROP_STORE_READ_TIMEOUT);
+        assert_eq!(reader.get(B256::ZERO).await, None);
+    }
+}

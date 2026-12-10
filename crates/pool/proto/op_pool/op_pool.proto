@@ -332,6 +332,9 @@ service OpPool {
 
   // Get extended status for a user operation
   rpc GetOpStatus(GetOpStatusRequest) returns (GetOpStatusResponse);
+
+  // Get the record of a user operation that was dropped from the pool without being mined
+  rpc GetDroppedOp(GetDroppedOpRequest) returns (GetDroppedOpResponse);
 }
 
 message GetSupportedEntryPointsRequest {}
@@ -494,6 +497,28 @@ message RemoveOpsRequest {
   bytes entry_point = 1;
   // The serialized UserOperation hashes to remove
   repeated bytes hashes = 2;
+  // Optional builder rejection reasons for some of `hashes`. A hash without an
+  // entry here is removed as a plain request. Pools that predate this field
+  // ignore it.
+  repeated OpRejection rejections = 3;
+}
+
+// Why a bundle builder rejected a UserOperation
+message OpRejection {
+  // The serialized UserOperation hash
+  bytes hash = 1;
+  OpRejectionKind kind = 2;
+  // Human-readable message, including the entry point revert reason when there is one
+  string message = 3;
+}
+
+enum OpRejectionKind {
+  OP_REJECTION_KIND_UNSPECIFIED = 0;
+  OP_REJECTION_KIND_FAILED_REVALIDATION = 1;
+  OP_REJECTION_KIND_FAILED_IN_BUNDLE = 2;
+  OP_REJECTION_KIND_CONDITION_NOT_MET = 3;
+  OP_REJECTION_KIND_INVALID_TIME_RANGE = 4;
+  OP_REJECTION_KIND_STALE_EIP7702_AUTH = 5;
 }
 message RemoveOpsResponse {
   oneof result {
@@ -705,6 +730,44 @@ message GetOpStatusResponse {
 }
 message GetOpStatusSuccess {
   PoolOperationStatus status = 1;
+}
+
+message GetDroppedOpRequest {
+  bytes hash = 1;
+}
+message GetDroppedOpResponse {
+  oneof result {
+    GetDroppedOpSuccess success = 1;
+    MempoolError failure = 2;
+  }
+}
+message GetDroppedOpSuccess {
+  // Unset when there is no record
+  optional DroppedOp dropped_op = 1;
+}
+
+message DroppedOp {
+  DropReasonCode code = 1;
+  optional string message = 2;
+  optional bytes replaced_by = 3;
+  bytes entry_point = 4;
+  // Unix time in seconds when the drop was recorded
+  uint64 dropped_at = 5;
+  optional uint64 dropped_at_block = 6;
+}
+
+enum DropReasonCode {
+  DROP_REASON_CODE_UNSPECIFIED = 0;
+  DROP_REASON_CODE_REPLACED = 1;
+  DROP_REASON_CODE_EXPIRED = 2;
+  DROP_REASON_CODE_REJECTED = 3;
+  DROP_REASON_CODE_CONDITION_NOT_MET = 4;
+  DROP_REASON_CODE_STALE_AUTHORIZATION = 5;
+  DROP_REASON_CODE_ENTITY_THROTTLED = 6;
+  DROP_REASON_CODE_POOL_FULL = 7;
+  DROP_REASON_CODE_SUBMISSION_FAILED = 8;
+  DROP_REASON_CODE_CANCELLED = 9;
+  DROP_REASON_CODE_OTHER = 10;
 }
 
 message PendingBundleInfo {
