@@ -25,7 +25,7 @@ use redis::{
     aio::MultiplexedConnection, cluster::ClusterClientBuilder, cluster_async::ClusterConnection,
 };
 use rundler_types::pool::DroppedOp;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::DropStore;
 
@@ -33,6 +33,9 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const CLUSTER_RETRIES: u32 = 2;
+/// Upper bound on a read task, including time queued in the cluster client
+const READ_TASK_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_READS_IN_FLIGHT: usize = 64;
 
 /// Drop store backed by Redis.
 ///
@@ -43,6 +46,7 @@ pub struct RedisDropStore {
     chain_id: u64,
     ttl_secs: u64,
     conn: Arc<ConnectionManager>,
+    read_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for RedisDropStore {
@@ -200,6 +204,7 @@ impl RedisDropStore {
                 uri: uri.to_string(),
                 state: Mutex::new(ConnectionState::default()),
             }),
+            read_permits: Arc::new(Semaphore::new(MAX_READS_IN_FLIGHT)),
         })
     }
 
@@ -207,24 +212,50 @@ impl RedisDropStore {
         format!("rundler:{}:dropped:{hash:?}", self.chain_id)
     }
 
-    async fn query<T: FromRedisValue + Send + 'static>(&self, cmd: &Cmd) -> anyhow::Result<T> {
+    /// Runs a command in the caller's task. Used for writes: the recorder runs them
+    /// one at a time, and if it stops waiting the command (and any cluster retry) is
+    /// cancelled, so an old write can never land after a newer one for the same key.
+    async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> anyhow::Result<T> {
+        let (generation, conn) = self.conn.get().await?;
+        let result = conn.query(cmd).await;
+        if let Err(error) = &result
+            && needs_reconnect(error)
+        {
+            self.conn.reset(generation);
+        }
+        result.map_err(Into::into)
+    }
+
+    /// Runs a read in its own task, bounded by `READ_TASK_TIMEOUT` and at most
+    /// `MAX_READS_IN_FLIGHT` at a time. Status reads stop waiting after 100 ms, but the
+    /// task still finishes (and resets a stalled connection) without piling up.
+    async fn read<T: FromRedisValue + Send + 'static>(&self, cmd: &Cmd) -> anyhow::Result<T> {
+        let permit = self
+            .read_permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!("too many drop store redis reads in flight"))?;
         let (generation, conn) = self.conn.get().await?;
         let manager = self.conn.clone();
         let cmd = cmd.clone();
-        // Spawned so the driver's response timeout, and the reset below, still run
-        // when the caller stops waiting first (status reads give up after 100 ms).
         tokio::spawn(async move {
-            let result = conn.query(&cmd).await;
-            if let Err(error) = &result
-                && needs_reconnect(error)
-            {
-                manager.reset(generation);
+            let _permit = permit;
+            match tokio::time::timeout(READ_TASK_TIMEOUT, conn.query(&cmd)).await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err(error)) => {
+                    if needs_reconnect(&error) {
+                        manager.reset(generation);
+                    }
+                    Err(error.into())
+                }
+                Err(_) => {
+                    manager.reset(generation);
+                    Err(anyhow::anyhow!("drop store redis read timed out"))
+                }
             }
-            result
         })
         .await
-        .context("drop store redis query task failed")?
-        .map_err(Into::into)
+        .context("drop store redis read task failed")?
     }
 }
 
@@ -256,7 +287,7 @@ impl DropStore for RedisDropStore {
     async fn get(&self, hash: B256) -> anyhow::Result<Option<DroppedOp>> {
         let mut cmd = redis::cmd("GET");
         cmd.arg(self.key(hash));
-        let value: Option<String> = self.query(&cmd).await?;
+        let value: Option<String> = self.read(&cmd).await?;
         value
             .map(|v| serde_json::from_str(&v).context("invalid drop store record"))
             .transpose()
@@ -295,6 +326,19 @@ mod tests {
     fn cluster_detection() {
         assert!(is_cluster_enabled("# Cluster\r\ncluster_enabled:1\r\n"));
         assert!(!is_cluster_enabled("# Cluster\r\ncluster_enabled:0\r\n"));
+    }
+
+    #[tokio::test]
+    async fn reads_fail_fast_when_too_many_in_flight() {
+        let store = RedisDropStore::new("redis://127.0.0.1:1", 1, Duration::from_secs(60)).unwrap();
+        let _held = store
+            .read_permits
+            .clone()
+            .acquire_many_owned(MAX_READS_IN_FLIGHT as u32)
+            .await
+            .unwrap();
+        let err = store.get(B256::ZERO).await.unwrap_err();
+        assert!(err.to_string().contains("too many"), "{err}");
     }
 
     #[test]

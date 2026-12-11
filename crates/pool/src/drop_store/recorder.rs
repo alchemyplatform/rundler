@@ -44,6 +44,10 @@ struct DropRecorderMetrics {
     #[metric(describe = "the number of drop records discarded because the write queue was full.")]
     records_dropped_queue_full: Counter,
     #[metric(
+        describe = "the number of delete commands for re-added ops discarded because the write queue was full."
+    )]
+    deletes_dropped_queue_full: Counter,
+    #[metric(
         describe = "the number of delete commands completed for ops added to the pool, whether or not a record existed."
     )]
     delete_commands: Counter,
@@ -148,8 +152,11 @@ impl DropRecorder {
     fn enqueue(&self, tx: &mpsc::Sender<WriteCmd>, cmd: WriteCmd) {
         match tx.try_send(cmd) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::error::TrySendError::Full(WriteCmd::Record(..))) => {
                 self.metrics.records_dropped_queue_full.increment(1);
+            }
+            Err(mpsc::error::TrySendError::Full(WriteCmd::Delete(_))) => {
+                self.metrics.deletes_dropped_queue_full.increment(1);
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
