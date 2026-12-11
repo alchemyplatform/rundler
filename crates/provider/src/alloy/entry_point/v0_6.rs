@@ -23,12 +23,13 @@ use alloy_sol_types::{ContractError as SolContractError, SolInterface};
 use alloy_transport::TransportError;
 use anyhow::Context;
 use rundler_contracts::v0_6::{
-    DepositInfo as DepositInfoV0_6, ENTRY_POINT_V0_6_DEPLOYED_BYTECODE, GetEntryPointBalances,
-    IAggregator,
+    DepositInfo as DepositInfoV0_6, ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE,
+    GetEntryPointBalances, IAggregator,
     IEntryPoint::{
         ExecutionResult as ExecutionResultV0_6, FailedOp, IEntryPointCalls, IEntryPointErrors,
         IEntryPointInstance, handleAggregatedOpsCall, handleOpsCall,
     },
+    IEntryPointSimulations::IEntryPointSimulationsInstance,
     UserOperation as ContractUserOperation, UserOpsPerAggregator as UserOpsPerAggregatorV0_6,
 };
 use rundler_types::{
@@ -401,17 +402,38 @@ where
 
     fn get_state_gas_simulate_handle_op_call(
         &self,
-        _op: Self::UO,
-        _skip_post_op: bool,
-        _target: Address,
-        _target_call_data: Bytes,
-        _gas: u64,
-        _state_override: StateOverride,
+        op: Self::UO,
+        skip_post_op: bool,
+        target: Address,
+        target_call_data: Bytes,
+        gas: u64,
+        mut state_override: StateOverride,
     ) -> ProviderResult<(TransactionRequest, StateOverride)> {
-        Err(anyhow::anyhow!(
-            "EntryPoint v0.6 simulateHandleOp always reverts, which undoes the state to measure"
-        )
-        .into())
+        // v0.6 `simulateHandleOp` always reverts, which would undo the state to measure:
+        // `EntryPointSimulations` (by code override, unless the caller overrode the code, as the
+        // call gas proxy does) returns its result instead. It computes its SenderCreator rather
+        // than storing it, so it writes no state the real entry point would not.
+        let addr = *self.i_entry_point.address();
+        let account = state_override.entry(addr).or_default();
+        if account.code.is_none() {
+            account.code = Some(self.get_simulations_bytecode().clone());
+        }
+        if let Some(authorization) = op.authorization_tuple() {
+            authorization_utils::apply_7702_overrides(
+                &mut state_override,
+                op.sender(),
+                authorization.address,
+            );
+        }
+
+        let ep_simulations =
+            IEntryPointSimulationsInstance::new(addr, self.i_entry_point.provider());
+        let call = ep_simulations
+            .simulateHandleOpNoRevert(op.into(), target, target_call_data, skip_post_op)
+            .gas(gas)
+            .from(SIMULATION_SENDER)
+            .into_transaction_request();
+        Ok((call.inner, state_override))
     }
 
     fn get_tracer_simulate_validation_call(
@@ -558,8 +580,10 @@ where
         true
     }
 
+    /// `EntryPointSimulations`: the v0.6 entry point with a `simulateHandleOp` that returns, for
+    /// state-gas simulations
     fn get_simulations_bytecode(&self) -> &Bytes {
-        &ENTRY_POINT_V0_6_DEPLOYED_BYTECODE
+        &ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE
     }
 }
 
@@ -811,9 +835,98 @@ impl From<DepositInfoV0_6> for DepositInfo {
 #[cfg(test)]
 mod tests {
     use alloy_provider::RootProvider;
+    use alloy_sol_types::SolCall;
+    use rundler_contracts::v0_6::IEntryPointSimulations::simulateHandleOpNoRevertCall;
+    use rundler_types::v0_6::UserOperationRequiredFields;
 
     use super::*;
     use crate::ZeroDAGasOracle;
+
+    /// The state-gas call runs `EntryPointSimulations.simulateHandleOpNoRevert`, by code override
+    /// at the entry point unless the caller overrode its code (as the call gas proxy does),
+    /// keeping the caller's other fields.
+    #[test]
+    fn test_state_gas_simulate_handle_op_call() {
+        let chain_spec = ChainSpec::default();
+        let provider =
+            RootProvider::<AnyNetwork>::new_http("http://localhost:8545".parse().unwrap());
+        let entry_point =
+            EntryPointProvider::new(chain_spec.clone(), 1, 1, 1, 1, provider, ZeroDAGasOracle);
+        let addr = chain_spec.entry_point_address_v0_6;
+        let op = UserOperationBuilder::new(
+            &chain_spec,
+            UserOperationRequiredFields {
+                sender: Address::with_last_byte(1),
+                nonce: U256::ZERO,
+                init_code: Bytes::new(),
+                call_data: Bytes::new(),
+                call_gas_limit: 7,
+                verification_gas_limit: 8,
+                pre_verification_gas: 0,
+                max_fee_per_gas: 0,
+                max_priority_fee_per_gas: 0,
+                paymaster_and_data: Bytes::new(),
+                signature: Bytes::new(),
+            },
+        )
+        .build();
+        let target = Address::with_last_byte(2);
+
+        let mut state_override = StateOverride::default();
+        state_override.insert(
+            addr,
+            AccountOverride {
+                balance: Some(U256::from(9)),
+                ..Default::default()
+            },
+        );
+        let (tx, state_override) = entry_point
+            .get_state_gas_simulate_handle_op_call(
+                op.clone(),
+                true,
+                target,
+                Bytes::from_static(&[3]),
+                100,
+                state_override,
+            )
+            .unwrap();
+        let account = &state_override[&addr];
+        assert_eq!(
+            account.code.as_ref(),
+            Some(&ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE)
+        );
+        assert_eq!(account.balance, Some(U256::from(9)));
+        assert_eq!(tx.gas, Some(100));
+        assert_eq!(tx.from, Some(SIMULATION_SENDER));
+        let call = simulateHandleOpNoRevertCall::abi_decode(tx.input.input().unwrap()).unwrap();
+        assert_eq!(call.target, target);
+        assert_eq!(call.targetCallData, Bytes::from_static(&[3]));
+        assert!(call.skipPostOp);
+        assert_eq!(call.op.callGasLimit, U256::from(7));
+
+        // a caller's code (the call gas proxy) is kept
+        let mut state_override = StateOverride::default();
+        state_override.insert(
+            addr,
+            AccountOverride {
+                code: Some(Bytes::from_static(&[4])),
+                ..Default::default()
+            },
+        );
+        let (tx, state_override) = entry_point
+            .get_state_gas_simulate_handle_op_call(
+                op,
+                false,
+                Address::ZERO,
+                Bytes::new(),
+                100,
+                state_override,
+            )
+            .unwrap();
+        assert_eq!(state_override[&addr].code, Some(Bytes::from_static(&[4])));
+        let call = simulateHandleOpNoRevertCall::abi_decode(tx.input.input().unwrap()).unwrap();
+        assert!(!call.skipPostOp);
+    }
 
     #[test]
     fn test_decode_handle_ops_revert_return_data_out_of_bounds() {

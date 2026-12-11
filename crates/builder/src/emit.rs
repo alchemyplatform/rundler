@@ -233,6 +233,9 @@ pub enum OpRejectionReason {
     /// Operation's EIP-7702 authorization tuple has a stale nonce and its
     /// sender is not delegated to the tuple's address
     StaleEip7702Auth { chain_nonce: u64, auth_nonce: u64 },
+    /// Operation is in reservoir mode, and its paymaster now returns a postOp context, which its
+    /// entry point version does not support in reservoir mode
+    ReservoirModePostOp,
 }
 
 impl OpRejectionReason {
@@ -271,6 +274,11 @@ impl OpRejectionReason {
                 format!(
                     "EIP-7702 authorization nonce {auth_nonce} does not match account nonce {chain_nonce}"
                 ),
+            ),
+            OpRejectionReason::ReservoirModePostOp => OpRejection::new(
+                OpRejectionKind::FailedRevalidation,
+                "the paymaster now returns a postOp context, which reservoir mode does not \
+                 support on this entry point version",
             ),
         }
     }

@@ -24,7 +24,7 @@ use rundler_provider::{
     DAGasOracleSync, EvmProvider, FeeEstimator, ProvidersWithEntryPointT, SimulationProvider,
     StateOverride,
 };
-use rundler_sim::{MempoolConfig, Prechecker, Simulator};
+use rundler_sim::{MempoolConfig, Prechecker, Simulator, gas};
 use rundler_types::{
     Entity, EntityUpdate, EntityUpdateType, EntryPointVersion, GasFees, UserOperation,
     UserOperationId, UserOperationPermissions, UserOperationVariant,
@@ -32,7 +32,7 @@ use rundler_types::{
     entry_point_metrics::{self, AaErrorStage},
     pool::{
         BundleOutcome, MempoolError, OpToRemove, PaymasterMetadata, PoolOperation,
-        PoolOperationStatus, Reputation, ReputationStatus, StakeStatus,
+        PoolOperationStatus, PrecheckViolation, Reputation, ReputationStatus, StakeStatus,
     },
 };
 use rundler_utils::{emit::WithEntryPoint, guard_timer::CustomTimerGuard};
@@ -712,6 +712,17 @@ where
         let execution_gas_check_future =
             self.check_execution_gas_limit_efficiency(op.clone(), block_hash);
         let (sim_result, _) = tokio::try_join!(sim_fut, execution_gas_check_future)?;
+
+        // Validation shows whether the paymaster returns a postOp context, which a v0.6 op in
+        // reservoir mode may not (see `gas::reservoir_mode_supports_post_op`)
+        if let Some(reservoir_gas) = precheck_ret.reservoir_gas
+            && sim_result.requires_post_op
+            && !gas::reservoir_mode_supports_post_op(op.entry_point_version())
+        {
+            return Err(MempoolError::PrecheckViolation(
+                PrecheckViolation::ReservoirGasTooHigh(reservoir_gas, 0),
+            ));
+        }
 
         // Check if op has more than the maximum allowed expected storage slots
         let expected_slots = sim_result.expected_storage.num_slots();
@@ -3050,6 +3061,35 @@ mod tests {
         }
     }
 
+    /// A v0.6 op in reservoir mode is rejected once validation shows that its paymaster returns a
+    /// postOp context. A metered op with one is admitted.
+    #[tokio::test]
+    async fn test_reservoir_op_with_post_op_rejected() {
+        let op = OpWithErrors {
+            requires_post_op: true,
+            ..reservoir_op(Address::random(), 0)
+        };
+        let pool = create_pool_with_config(default_config(), vec![op.clone()]);
+        let err = pool
+            .add_operation(OperationOrigin::Local, op.op, Default::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            MempoolError::PrecheckViolation(PrecheckViolation::ReservoirGasTooHigh(37_882_800, 0))
+        ));
+
+        let op = OpWithErrors {
+            requires_post_op: true,
+            ..create_op(Address::random(), 0, 100, None)
+        };
+        let pool = create_pool_with_config(default_config(), vec![op.clone()]);
+        pool.add_operation(OperationOrigin::Local, op.op, Default::default())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_reservoir_ops_per_sender_cap() {
         let sender = Address::random();
@@ -3165,6 +3205,8 @@ mod tests {
         trusted: bool,
         reservoir_gas: Option<u128>,
         pvg_state: PvgState,
+        /// Whether validation finds that the paymaster returns a postOp context
+        requires_post_op: bool,
     }
 
     fn default_config() -> PoolConfig {
@@ -3334,6 +3376,7 @@ mod tests {
                                 ..EntityInfos::default()
                             },
                             pre_op_gas: 100_000,
+                            requires_post_op: op.requires_post_op,
                             ..SimulationResult::default()
                         })
                     }
@@ -3427,6 +3470,7 @@ mod tests {
             trusted: false,
             reservoir_gas: None,
             pvg_state: PvgState::unknown(),
+            requires_post_op: false,
         }
     }
 
@@ -3457,6 +3501,7 @@ mod tests {
             trusted: false,
             reservoir_gas: None,
             pvg_state: PvgState::unknown(),
+            requires_post_op: false,
         }
     }
 
@@ -3477,6 +3522,7 @@ mod tests {
             trusted: false,
             reservoir_gas: None,
             pvg_state: PvgState::unknown(),
+            requires_post_op: false,
         }
     }
 
@@ -3492,6 +3538,7 @@ mod tests {
             trusted: false,
             reservoir_gas: None,
             pvg_state: PvgState::unknown(),
+            requires_post_op: false,
         }
     }
 
