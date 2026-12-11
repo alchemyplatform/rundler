@@ -183,6 +183,16 @@ pub enum SkipReason {
         /// Cost of the operation at the current gas price
         actual_cost: U256,
     },
+    /// Paymaster deposit left after the operations already in the bundle does not cover the
+    /// operation's max cost
+    InsufficientPaymasterDeposit {
+        /// The operation's paymaster
+        paymaster: Address,
+        /// Paymaster deposit not yet used by operations in the bundle
+        remaining_deposit: U256,
+        /// Max cost of the operation
+        max_cost: U256,
+    },
     /// Bundle ran out of space by simulation gas limit to include the operation
     SimulationGasLimit,
     /// Bundle ran out of space by target gas limit to include the operation
@@ -233,6 +243,15 @@ pub enum OpRejectionReason {
     /// Operation is in reservoir mode, and its paymaster now returns a postOp context, which its
     /// entry point version does not support in reservoir mode
     ReservoirModePostOp,
+    /// The paymaster's deposit does not cover the operation's max cost
+    PaymasterDepositTooLow {
+        /// The operation's paymaster
+        paymaster: Address,
+        /// The paymaster's deposit
+        deposit: U256,
+        /// Max cost of the operation
+        max_cost: U256,
+    },
 }
 
 /// Reason for a condition not being met
