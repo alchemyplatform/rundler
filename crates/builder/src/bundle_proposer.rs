@@ -973,6 +973,12 @@ where
         let mut paymasters_to_reject = Vec::<EntityInfo>::new();
         let mut passed_target = false;
         let block_timestamp = Timestamp::new(block_timestamp);
+        // EntryPoint v0.8 and later reject an op while `block.timestamp <= validAfter`, earlier
+        // versions only while `block.timestamp < validAfter`.
+        let valid_after_is_exclusive = match self.ep_providers.entry_point().version() {
+            EntryPointVersion::V0_6 | EntryPointVersion::V0_7 => false,
+            EntryPointVersion::V0_8 | EntryPointVersion::V0_9 => true,
+        };
 
         for (po, simulation) in ops_with_simulations {
             // first process any possible rejections
@@ -1041,12 +1047,15 @@ where
             // compares `validAfter` with that block's timestamp, which can be behind the current
             // time used above. Skip an op that isn't valid yet at this proposal's block instead of
             // letting it fail there with AA22 or AA32 and be removed from the pool.
-            if simulation.valid_time_range.valid_after > block_timestamp {
+            let valid_after = simulation.valid_time_range.valid_after;
+            if valid_after > block_timestamp
+                || (valid_after_is_exclusive && valid_after == block_timestamp)
+            {
                 self.emit(BuilderEvent::skipped_op(
                     self.builder_tag.clone(),
                     op.hash(),
                     SkipReason::NotValidAtBlockTimestamp {
-                        valid_after: simulation.valid_time_range.valid_after,
+                        valid_after,
                         block_timestamp,
                     },
                 ));
@@ -2993,9 +3002,18 @@ mod tests {
     #[tokio::test]
     async fn test_skips_but_not_rejects_op_not_yet_valid_at_block_timestamp() {
         let block_timestamp = Timestamp::now() - Duration::from_secs(10);
-        for (valid_after, included) in [
-            (block_timestamp + Duration::from_secs(5), false),
-            (block_timestamp, true),
+        let before = block_timestamp - Duration::from_secs(1);
+        let after = block_timestamp + Duration::from_secs(5);
+        // v0.8 and later reject an op whose `validAfter` equals the block timestamp.
+        for (entry_point_version, valid_after, included) in [
+            (EntryPointVersion::V0_6, after, false),
+            (EntryPointVersion::V0_6, block_timestamp, true),
+            (EntryPointVersion::V0_7, block_timestamp, true),
+            (EntryPointVersion::V0_8, after, false),
+            (EntryPointVersion::V0_8, block_timestamp, false),
+            (EntryPointVersion::V0_8, before, true),
+            (EntryPointVersion::V0_9, block_timestamp, false),
+            (EntryPointVersion::V0_9, before, true),
         ] {
             let op = default_op();
             let bundle = mock_make_bundle_at(
@@ -3023,24 +3041,31 @@ mod tests {
                 U256::MAX,
                 None,
                 vec![],
-                EntryPointVersion::V0_6,
+                entry_point_version,
                 ForkActivation::Never,
                 block_timestamp.seconds_since_epoch(),
                 None,
             )
             .await
             .expect("should make a bundle");
-            assert!(bundle.rejected_ops.is_empty());
+            assert!(
+                bundle.rejected_ops.is_empty(),
+                "{entry_point_version:?} rejected an op"
+            );
             if included {
                 assert_eq!(
                     bundle.ops_per_aggregator,
                     vec![UserOpsPerAggregator {
                         user_ops: vec![op],
                         ..Default::default()
-                    }]
+                    }],
+                    "{entry_point_version:?} should bundle the op"
                 );
             } else {
-                assert!(bundle.ops_per_aggregator.is_empty());
+                assert!(
+                    bundle.ops_per_aggregator.is_empty(),
+                    "{entry_point_version:?} should skip the op"
+                );
             }
         }
     }
