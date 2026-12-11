@@ -69,6 +69,8 @@ pub(super) struct ExitInfo {
     #[serde(rename = "gasUsed")]
     pub(super) gas_used: u64,
     pub(super) data: String,
+    #[serde(default)]
+    pub(super) truncated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
