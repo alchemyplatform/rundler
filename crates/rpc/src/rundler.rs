@@ -23,7 +23,7 @@ use rundler_provider::{EvmProvider, FeeEstimator};
 use rundler_types::{
     GasFees, UserOperation, UserOperationId, UserOperationVariant,
     authorization::Eip7702Auth,
-    builder::{Builder as BuilderT, DelegationStatus},
+    builder::{Builder as BuilderT, DelegationId, DelegationStatus},
     chain::ChainSpec,
     pool::Pool,
 };
@@ -520,9 +520,35 @@ where
         }
 
         // Validate: signature must be recoverable.
-        auth.recover_authority().map_err(|e| {
+        let authority = auth.recover_authority().map_err(|e| {
             EthRpcError::InvalidParams(format!("invalid authorization signature: {e}"))
         })?;
+
+        // A request for a delegation the builder already knows is a retry: its nonce has
+        // normally been consumed by the original, so it must not be rejected as stale.
+        let id = DelegationId::from_auth(&auth);
+        let status = self
+            .builder
+            .get_delegation_status(id.clone())
+            .await
+            .map_err(|e| anyhow::anyhow!("builder error: {e:?}"))?;
+        if matches!(status, DelegationStatus::Pending) {
+            return Ok(id.into());
+        }
+
+        // A usable nonce on a delegation recorded as mined means the mined transaction may
+        // have been reorged out; the builder confirms that and sends it again if so.
+        let (latest, pending) = self.authority_nonces(authority).await?;
+        // Some nodes report a pending count below the latest one.
+        if !(latest..=pending.max(latest)).contains(&auth.nonce) {
+            if matches!(status, DelegationStatus::Mined { .. }) {
+                return Ok(id.into());
+            }
+            return Err(EthRpcError::InvalidParams(format!(
+                "authorization nonce {} is not the account's current nonce (latest {latest}, pending {pending})",
+                auth.nonce
+            )));
+        }
 
         let id = self
             .builder
@@ -531,6 +557,16 @@ where
             .map_err(|e| anyhow::anyhow!("builder error: {e:?}"))?;
 
         Ok(id.into())
+    }
+
+    /// Returns the (latest, pending) transaction count of `authority`.
+    async fn authority_nonces(&self, authority: Address) -> EthResult<(u64, u64)> {
+        Ok(future::try_join(
+            self.evm_provider.get_transaction_count(authority, None),
+            self.evm_provider.get_pending_transaction_count(authority),
+        )
+        .await
+        .context("should get authority nonce")?)
     }
 
     async fn delegation_status(&self, delegation_id: B256) -> EthResult<RpcDelegationStatus> {
@@ -593,5 +629,155 @@ where
                 max_fee_per_gas: U128::from(suggested_max_fee),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_eips::eip7702::Authorization;
+    use alloy_signer::SignerSync;
+    use alloy_signer_local::PrivateKeySigner;
+    use rundler_provider::{MockEvmProvider, MockFeeEstimator};
+    use rundler_types::{builder::MockBuilder, pool::MockPool};
+
+    use super::*;
+    use crate::eth::EntryPointRouterBuilder;
+
+    const CHAIN_ID: u64 = 1;
+    const LATEST: u64 = 5;
+    const PENDING: u64 = 7;
+
+    fn signed_auth(signer: &PrivateKeySigner, nonce: u64) -> Eip7702Auth {
+        let auth = Authorization {
+            chain_id: U256::from(CHAIN_ID),
+            address: Address::with_last_byte(0xAA),
+            nonce,
+        };
+        let sig = signer.sign_hash_sync(&auth.signature_hash()).unwrap();
+        auth.into_signed(sig).into()
+    }
+
+    fn api(
+        authority: Address,
+        pending: u64,
+        status: DelegationStatus,
+        builder_calls: usize,
+    ) -> RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider> {
+        let chain_spec = ChainSpec {
+            id: CHAIN_ID,
+            eip7702_enabled: true,
+            ..Default::default()
+        };
+
+        let mut provider = MockEvmProvider::new();
+        provider
+            .expect_get_transaction_count()
+            .withf(move |a, b| *a == authority && b.is_none())
+            .returning(|_, _| Ok(LATEST));
+        provider
+            .expect_get_pending_transaction_count()
+            .withf(move |a| *a == authority)
+            .returning(move |_| Ok(pending));
+
+        let mut builder = MockBuilder::new();
+        builder
+            .expect_get_delegation_status()
+            .returning(move |_| Ok(status.clone()));
+        builder
+            .expect_send_sponsored_delegation()
+            .times(builder_calls)
+            .returning(|auth, _| Ok(DelegationId::from_auth(&auth)));
+
+        RundlerApi::new(
+            &chain_spec,
+            EntryPointRouterBuilder::default().build(),
+            MockPool::new(),
+            MockFeeEstimator::new(),
+            provider,
+            Arc::new(builder),
+            RundlerApiSettings {
+                sponsored_delegation_enabled: true,
+                ..Default::default()
+            },
+        )
+    }
+
+    async fn send_with_status(
+        nonce: u64,
+        status: DelegationStatus,
+        builder_calls: usize,
+    ) -> EthResult<B256> {
+        let signer = PrivateKeySigner::random();
+        let api = api(signer.address(), PENDING, status, builder_calls);
+        RundlerApi::send_sponsored_delegation(&api, signed_auth(&signer, nonce), None).await
+    }
+
+    async fn send(nonce: u64, builder_calls: usize) -> EthResult<B256> {
+        send_with_status(nonce, DelegationStatus::Unknown, builder_calls).await
+    }
+
+    #[tokio::test]
+    async fn delegation_with_stale_nonce_is_rejected() {
+        let err = send(LATEST - 1, 0).await.unwrap_err();
+        assert!(
+            matches!(&err, EthRpcError::InvalidParams(m) if m.contains("latest 5, pending 7")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegation_with_future_nonce_is_rejected() {
+        let err = send(PENDING + 1, 0).await.unwrap_err();
+        assert!(matches!(err, EthRpcError::InvalidParams(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn delegation_with_latest_nonce_is_accepted() {
+        send(LATEST, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegation_with_pending_nonce_is_accepted() {
+        send(PENDING, 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_of_mined_delegation_returns_id_despite_consumed_nonce() {
+        let tx_hash = B256::with_last_byte(1);
+        let id = send_with_status(LATEST - 1, DelegationStatus::Mined { tx_hash }, 0)
+            .await
+            .unwrap();
+        assert_ne!(id, B256::ZERO);
+    }
+
+    #[tokio::test]
+    async fn retry_of_pending_delegation_returns_id_without_sending() {
+        send_with_status(LATEST - 1, DelegationStatus::Pending, 0)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_of_mined_delegation_with_usable_nonce_goes_to_builder() {
+        let tx_hash = B256::with_last_byte(1);
+        send_with_status(LATEST, DelegationStatus::Mined { tx_hash }, 1)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delegation_accepts_latest_nonce_when_pending_count_lags() {
+        let signer = PrivateKeySigner::random();
+        let api = api(signer.address(), LATEST - 1, DelegationStatus::Unknown, 1);
+        RundlerApi::send_sponsored_delegation(&api, signed_auth(&signer, LATEST), None)
+            .await
+            .unwrap();
+
+        let api = self::api(signer.address(), LATEST - 1, DelegationStatus::Unknown, 0);
+        let err =
+            RundlerApi::send_sponsored_delegation(&api, signed_auth(&signer, LATEST + 1), None)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, EthRpcError::InvalidParams(_)), "{err:?}");
     }
 }

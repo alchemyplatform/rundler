@@ -460,6 +460,9 @@ The authorization must:
 
 - Have a `chainId` matching the bundler's chain.
 - Carry a valid ECDSA signature recoverable to the EOA being delegated.
+- Have a `nonce` that is currently usable for the EOA: not lower than the EOA's latest transaction count and not higher than its pending transaction count. Otherwise the request is rejected with an invalid params error.
+
+Submitting the same authorization again while it is queued, in flight, or recently mined returns the same delegation ID without sending it a second time. The nonce rule does not apply to such a retry, since the original submission normally uses up that nonce. If the original transaction was reorged out and never re-mined, the retry sends the delegation again.
 
 ##### Parameters
 
@@ -476,7 +479,7 @@ The authorization must:
     {
       chainId: "0x...",   // uint256, must match the bundler's chain
       address: "0x...",   // address, the delegate contract address
-      nonce: "0x...",     // uint64, the EOA's current nonce
+      nonce: "0x...",     // uint64, must be the EOA's current nonce (between its latest and pending transaction count)
       yParity: "0x0",     // uint8, signature parity (0 or 1)
       r: "0x...",         // bytes32, signature r value
       s: "0x..."          // bytes32, signature s value
