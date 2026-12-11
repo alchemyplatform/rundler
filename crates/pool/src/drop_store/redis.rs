@@ -35,6 +35,8 @@ const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const CLUSTER_RETRIES: u32 = 2;
 /// Upper bound on a read task, including time queued in the cluster client
 const READ_TASK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Shorter than the recorder's write deadline so a stalled command can reset the connection.
+const WRITE_COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_READS_IN_FLIGHT: usize = 64;
 
 /// Drop store backed by Redis.
@@ -217,7 +219,13 @@ impl RedisDropStore {
     /// cancelled, so an old write can never land after a newer one for the same key.
     async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> anyhow::Result<T> {
         let (generation, conn) = self.conn.get().await?;
-        let result = conn.query(cmd).await;
+        let result = match tokio::time::timeout(WRITE_COMMAND_TIMEOUT, conn.query(cmd)).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.conn.reset(generation);
+                anyhow::bail!("drop store redis write timed out");
+            }
+        };
         if let Err(error) = &result
             && needs_reconnect(error)
         {
@@ -304,6 +312,7 @@ impl DropStore for RedisDropStore {
 mod tests {
     use alloy_primitives::Address;
     use rundler_types::pool::DropReasonCode;
+    use tokio::io::{self, AsyncWriteExt};
 
     use super::*;
 
@@ -339,6 +348,30 @@ mod tests {
             .unwrap();
         let err = store.get(B256::ZERO).await.unwrap_err();
         assert!(err.to_string().contains("too many"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stalled_write_resets_connection() {
+        let uri = "redis://127.0.0.1:1";
+        let store = RedisDropStore::new(uri, 1, Duration::from_secs(60)).unwrap();
+        let client = Client::open(uri).unwrap();
+        let (stream, mut server) = io::duplex(1024);
+        // Answer Redis's two CLIENT SETINFO commands, then keep the socket open without replying.
+        server.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+        let (conn, driver) =
+            MultiplexedConnection::new(&client.get_connection_info().redis, stream)
+                .await
+                .unwrap();
+        let driver = tokio::spawn(driver);
+        store.conn.state.lock().conn = Some((0, Connection::Single(conn)));
+
+        let error = tokio::time::timeout(Duration::from_secs(2), store.delete(B256::ZERO))
+            .await
+            .expect("command should time out before the recorder")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "drop store redis write timed out");
+        assert!(store.conn.state.lock().conn.is_none());
+        driver.abort();
     }
 
     #[test]

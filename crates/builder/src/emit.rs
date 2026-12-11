@@ -18,7 +18,7 @@ use rundler_provider::TransactionRequest;
 use rundler_sim::{SimulationError, ViolationError};
 use rundler_types::{
     GasFees, TIME_RANGE_BUFFER, Timestamp, ValidTimeRange,
-    pool::{OpRejection, OpRejectionKind},
+    pool::{OpRejection, OpRejectionKind, SimulationViolation},
 };
 use rundler_utils::strs;
 
@@ -242,10 +242,16 @@ impl OpRejectionReason {
     /// Converts to the reason passed to the pool when the op is removed
     pub(crate) fn to_op_rejection(&self) -> OpRejection {
         match self {
-            OpRejectionReason::FailedRevalidation { error } => OpRejection::new(
-                OpRejectionKind::FailedRevalidation,
-                simulation_error_message(error),
-            ),
+            OpRejectionReason::FailedRevalidation { error } => {
+                let kind = if let ViolationError::Violations(violations) = &error.violation_error
+                    && let [SimulationViolation::InvalidTimeRange(..)] = violations.as_slice()
+                {
+                    OpRejectionKind::InvalidTimeRange
+                } else {
+                    OpRejectionKind::FailedRevalidation
+                };
+                OpRejection::new(kind, simulation_error_message(error))
+            }
             OpRejectionReason::FailedInBundle { message } => {
                 OpRejection::new(OpRejectionKind::FailedInBundle, message.as_str())
             }
@@ -415,9 +421,31 @@ impl Display for BuilderEvent {
 
 #[cfg(test)]
 mod tests {
-    use rundler_types::{ValidationRevert, pool::SimulationViolation};
+    use rundler_types::ValidationRevert;
 
     use super::*;
+
+    #[test]
+    fn revalidation_expiry_requires_a_time_range_violation_only() {
+        let invalid_time_range =
+            SimulationViolation::InvalidTimeRange(Timestamp::new(115), Timestamp::new(60));
+
+        for (violations, expected_kind) in [
+            (
+                vec![invalid_time_range.clone()],
+                OpRejectionKind::InvalidTimeRange,
+            ),
+            (
+                vec![invalid_time_range, SimulationViolation::InvalidSignature],
+                OpRejectionKind::FailedRevalidation,
+            ),
+        ] {
+            let reason = OpRejectionReason::FailedRevalidation {
+                error: SimulationError::from(ViolationError::Violations(violations)),
+            };
+            assert_eq!(reason.to_op_rejection().kind, expected_kind);
+        }
+    }
 
     #[test]
     fn revalidation_rejection_keeps_entry_point_revert_text() {
