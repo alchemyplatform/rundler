@@ -28,6 +28,7 @@ use tokio::sync::broadcast;
 use super::mempool::PoolConfig;
 use crate::{
     chain::{self, Chain},
+    drop_store::{DROP_STORE_WRITE_QUEUE_CAPACITY, DropRecorder},
     emit::OpPoolEvent,
     mempool::{
         AddressReputation, Mempool, PaymasterConfig, PaymasterTracker, ReputationParams, UoPool,
@@ -148,6 +149,13 @@ where
                     mempools.insert(pool_config.entry_point, pool);
                 }
             }
+        }
+
+        if let Some(store) = self.pool_builder.drop_store() {
+            let recorder = DropRecorder::new(store, DROP_STORE_WRITE_QUEUE_CAPACITY);
+            let events = self.event_sender.subscribe();
+            let chain_updates = chain_subscriber.subscribe();
+            task_spawner.spawn(Box::pin(recorder.run(events, chain_updates)));
         }
 
         let pool_handle = self.pool_builder.get_handle();

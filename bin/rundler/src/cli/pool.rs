@@ -15,7 +15,7 @@ use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use alloy_primitives::Address;
 use clap::Args;
-use rundler_pool::{LocalPoolBuilder, PoolConfig, PoolTask, PoolTaskArgs};
+use rundler_pool::{LocalPoolBuilder, PoolConfig, PoolTask, PoolTaskArgs, new_drop_store};
 use rundler_provider::Providers;
 use rundler_sim::MempoolConfigs;
 use rundler_task::TaskSpawnerExt;
@@ -24,6 +24,7 @@ use rundler_types::{
     chain::{ChainSpec, ForkActivation, TryIntoWithSpec},
 };
 use rundler_utils::emit::{self, EVENT_CHANNEL_CAPACITY};
+use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::broadcast;
 
 use super::CommonArgs;
@@ -253,9 +254,44 @@ pub struct PoolArgs {
         default_value = "600"
     )]
     pub suspect_rpc_backoff_max_secs: u64,
+
+    /// Redis URI for the store of dropped user operation records, which
+    /// `rundler_getUserOperationStatus` returns as `dropReason`. Works with a
+    /// single node or a cluster. When empty, records are kept in memory and
+    /// lost on restart.
+    // A secret: the URI can carry a password
+    #[arg(
+        long = "pool.drop_store_redis_uri",
+        name = "pool.drop_store_redis_uri",
+        env = "POOL_DROP_STORE_REDIS_URI",
+        hide_env_values = true,
+        default_value = "",
+        value_parser = super::parse_secret
+    )]
+    pub drop_store_redis_uri: SecretString,
+
+    /// How long dropped user operation records are kept, in seconds
+    #[arg(
+        long = "pool.drop_store_ttl_secs",
+        name = "pool.drop_store_ttl_secs",
+        env = "POOL_DROP_STORE_TTL_SECS",
+        default_value = "172800",
+        value_parser = clap::value_parser!(u64).range(1..=31_536_000)
+    )]
+    pub drop_store_ttl_secs: u64,
 }
 
 impl PoolArgs {
+    /// Creates the local pool builder, with the drop store configured by these arguments
+    pub fn local_pool_builder(&self, chain_id: u64) -> anyhow::Result<LocalPoolBuilder> {
+        let drop_store = new_drop_store(
+            self.drop_store_redis_uri.expose_secret(),
+            chain_id,
+            Duration::from_secs(self.drop_store_ttl_secs),
+        )?;
+        Ok(LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY).with_drop_store(drop_store))
+    }
+
     /// Convert the CLI arguments into the arguments for the OP Pool combining
     /// common and op pool specific arguments.
     pub async fn to_args(
@@ -385,7 +421,7 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
     PoolTask::new(
         task_args,
         event_sender,
-        LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY),
+        pool_args.local_pool_builder(chain_spec.id)?,
         providers,
     )
     .spawn(task_spawner)

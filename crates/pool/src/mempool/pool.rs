@@ -894,7 +894,9 @@ where
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Removes everything, returning the hashes of the live operations removed
+    pub(crate) fn clear(&mut self) -> Vec<B256> {
+        let removed = self.by_hash.keys().copied().collect();
         self.by_hash.clear();
         self.by_id.clear();
         self.best.clear();
@@ -908,6 +910,7 @@ where
         self.pool_size = SizeTracker::default();
         self.cache_size = SizeTracker::default();
         self.update_metrics();
+        removed
     }
 
     /// Set pending bundle info for user operations.

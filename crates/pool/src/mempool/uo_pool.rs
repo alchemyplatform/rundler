@@ -31,8 +31,8 @@ use rundler_types::{
     aggregator::SignatureAggregatorError,
     entry_point_metrics::{self, AaErrorStage},
     pool::{
-        BundleOutcome, MempoolError, PaymasterMetadata, PoolOperation, PoolOperationStatus,
-        PrecheckViolation, Reputation, ReputationStatus, StakeStatus,
+        BundleOutcome, MempoolError, OpToRemove, PaymasterMetadata, PoolOperation,
+        PoolOperationStatus, PrecheckViolation, Reputation, ReputationStatus, StakeStatus,
     },
 };
 use rundler_utils::{emit::WithEntryPoint, guard_timer::CustomTimerGuard};
@@ -126,23 +126,19 @@ where
 
     fn remove_operations_with_reason(&self, hashes: &[B256], reason: OpRemovalReason) {
         let mut count: u64 = 0;
-        let mut removed_hashes = vec![];
         {
             let mut state = self.state.write();
             for hash in hashes {
                 if let Some(op) = state.pool.remove_operation_by_hash(*hash) {
                     self.paymaster.remove_operation(&op.uo.id());
                     count += 1;
-                    removed_hashes.push(*hash);
+                    // Emitted under the state lock, see add_operation
+                    self.emit(OpPoolEvent::RemovedOp {
+                        op_hash: *hash,
+                        reason: reason.clone(),
+                    });
                 }
             }
-        }
-
-        for hash in removed_hashes {
-            self.emit(OpPoolEvent::RemovedOp {
-                op_hash: hash,
-                reason: reason.clone(),
-            })
         }
         self.ep_specific_metrics.removed_operations.increment(count);
     }
@@ -168,7 +164,8 @@ where
     }
 
     fn remove_entity(&self, entity: Entity) {
-        let removed_op_hashes = self.state.write().pool.remove_entity(entity);
+        let mut state = self.state.write();
+        let removed_op_hashes = state.pool.remove_entity(entity);
         let count = removed_op_hashes.len();
         self.emit(OpPoolEvent::RemovedEntity { entity });
         for op_hash in removed_op_hashes {
@@ -177,6 +174,7 @@ where
                 reason: OpRemovalReason::EntityRemoved { entity },
             })
         }
+        drop(state);
         self.ep_specific_metrics
             .removed_operations
             .increment(count as u64);
@@ -365,24 +363,28 @@ where
             // Remove throttled ops that were included in the block
             self.state.write().throttled_ops.remove(&op.hash);
 
-            if let Some(pool_op) = self
-                .state
-                .write()
-                .pool
-                .mine_operation(op, update.latest_block_number)
-            {
+            let mut state = self.state.write();
+            if let Some(pool_op) = state.pool.mine_operation(op, update.latest_block_number) {
                 // Only account for an entity once
                 for entity_addr in pool_op.entities().map(|e| e.address).unique() {
                     self.reputation.add_included(entity_addr);
                 }
                 // The pool copy can be a replacement with different limits, see Pool::mine_operation
-                if pool_op.uo.hash() == op.hash {
+                let pool_hash = pool_op.uo.hash();
+                if pool_hash == op.hash {
                     gas_metrics::record_mined_op_gas_efficiency(
                         self.config.entry_point,
                         &pool_op.uo,
                         op.success,
                         op.actual_gas_used,
                     );
+                } else {
+                    self.emit(OpPoolEvent::RemovedOp {
+                        op_hash: pool_hash,
+                        reason: OpRemovalReason::SameNonceMined {
+                            mined_hash: op.hash,
+                        },
+                    });
                 }
                 mined_op_count += 1;
             }
@@ -875,6 +877,19 @@ where
             if throttled {
                 state.throttled_ops.insert(hash);
             }
+
+            // Emitted under the state lock so it is ordered before any later removal
+            // of this op (replacement, entity throttling below), which the drop
+            // recorder relies on.
+            self.emit(OpPoolEvent::ReceivedOp {
+                op_hash: hash,
+                op: pool_op.uo.clone(),
+                block_number: pool_op.sim_block_number,
+                origin,
+                valid_after: pool_op.valid_time_range.valid_after,
+                valid_until: pool_op.valid_time_range.valid_until,
+                entities: entity_summary,
+            });
             hash
         };
 
@@ -897,23 +912,23 @@ where
             }
         });
 
-        // Emit event
-        let op_hash = pool_op.uo.hash();
-        self.emit(OpPoolEvent::ReceivedOp {
-            op_hash,
-            op: pool_op.uo,
-            block_number: pool_op.sim_block_number,
-            origin,
-            valid_after: pool_op.valid_time_range.valid_after,
-            valid_until: pool_op.valid_time_range.valid_until,
-            entities: entity_summary,
-        });
-
         Ok(hash)
     }
 
-    fn remove_operations(&self, hashes: &[B256]) {
-        self.remove_operations_with_reason(hashes, OpRemovalReason::Requested);
+    fn remove_operations(&self, ops: &[OpToRemove]) {
+        let mut requested = vec![];
+        for op in ops {
+            match &op.rejection {
+                Some(rejection) => self.remove_operations_with_reason(
+                    &[op.hash],
+                    OpRemovalReason::Rejected {
+                        rejection: rejection.clone(),
+                    },
+                ),
+                None => requested.push(op.hash),
+            }
+        }
+        self.remove_operations_with_reason(&requested, OpRemovalReason::Requested);
     }
 
     fn get_op_by_id(&self, id: &UserOperationId) -> Option<Arc<PoolOperation>> {
@@ -941,20 +956,15 @@ where
 
         let hash = po.uo.hash();
 
+        let mut state = self.state.write();
         // This can return none if the operation was removed by another thread
-        if self
-            .state
-            .write()
-            .pool
-            .remove_operation_by_hash(hash)
-            .is_none()
-        {
+        if state.pool.remove_operation_by_hash(hash).is_none() {
             return Ok(None);
         }
 
         self.emit(OpPoolEvent::RemovedOp {
             op_hash: hash,
-            reason: OpRemovalReason::Requested,
+            reason: OpRemovalReason::Cancelled,
         });
         Ok(Some(hash))
     }
@@ -1048,7 +1058,13 @@ where
 
     fn clear_state(&self, clear_mempool: bool, clear_paymaster: bool, clear_reputation: bool) {
         if clear_mempool {
-            self.state.write().pool.clear();
+            let mut state = self.state.write();
+            for op_hash in state.pool.clear() {
+                self.emit(OpPoolEvent::RemovedOp {
+                    op_hash,
+                    reason: OpRemovalReason::Requested,
+                });
+            }
         }
 
         if clear_paymaster {
@@ -1285,8 +1301,76 @@ mod tests {
             .await
             .unwrap();
         check_ops(pool.best_operations(1, None).unwrap(), uos);
-        pool.remove_operations(&[hash]);
+        pool.remove_operations(&[hash.into()]);
         assert_eq!(pool.best_operations(1, None).unwrap(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn remove_ops_emits_rejection_reason() {
+        use rundler_types::pool::{OpRejection, OpRejectionKind};
+
+        let ops = vec![
+            create_op(Address::random(), 0, 3, None),
+            create_op(Address::random(), 0, 2, None),
+        ];
+        let uos = ops.iter().map(|op| op.op.clone()).collect::<Vec<_>>();
+        let pool = create_pool(ops);
+        let mut events = pool.event_sender.subscribe();
+
+        let mut hashes = vec![];
+        for op in &uos {
+            hashes.push(
+                pool.add_operation(OperationOrigin::Local, op.clone(), default_perms())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let rejection =
+            OpRejection::new(OpRejectionKind::FailedInBundle, "AA21 didn't pay prefund");
+        pool.remove_operations(&[
+            OpToRemove::rejected(hashes[0], rejection.clone()),
+            hashes[1].into(),
+        ]);
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let OpPoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![
+                (hashes[0], OpRemovalReason::Rejected { rejection }),
+                (hashes[1], OpRemovalReason::Requested),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_op_by_id_emits_cancelled() {
+        let op = create_op(Address::random(), 0, 0, None);
+        let uo = op.op.clone();
+        let pool = create_pool(vec![op]);
+        let mut events = pool.event_sender.subscribe();
+        let hash = pool
+            .add_operation(OperationOrigin::Local, uo.clone(), default_perms())
+            .await
+            .unwrap();
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 11,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(pool.remove_op_by_id(&uo.id()).unwrap(), Some(hash));
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let OpPoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(removed, vec![(hash, OpRemovalReason::Cancelled)]);
     }
 
     #[tokio::test]
@@ -1308,7 +1392,7 @@ mod tests {
             hashes.push(hash);
         }
         check_ops(pool.best_operations(3, None).unwrap(), uos);
-        pool.remove_operations(&hashes);
+        pool.remove_operations(&hashes.into_iter().map(OpToRemove::from).collect::<Vec<_>>());
         assert_eq!(pool.best_operations(3, None).unwrap(), vec![]);
     }
 
@@ -1795,6 +1879,42 @@ mod tests {
             .collect::<Vec<_>>();
         // 160_000 used of 200_000
         assert_eq!(samples, vec![DebugValue::Histogram(vec![0.8.into()])]);
+    }
+
+    #[tokio::test]
+    async fn mined_op_with_same_nonce_emits_removal_for_pool_op() {
+        let (pool, uos) =
+            create_pool_insert_ops(vec![create_op(Address::random(), 0, 1, None)]).await;
+        let mut events = pool.event_sender.subscribe();
+        let pool_hash = uos[0].hash();
+        let mined_hash = B256::random();
+
+        pool.on_chain_update(&ChainUpdate {
+            latest_block_number: 1,
+            mined_ops: vec![MinedOp {
+                entry_point: pool.config.entry_point,
+                hash: mined_hash,
+                sender: uos[0].sender(),
+                nonce: uos[0].nonce(),
+                actual_gas_cost: U256::ZERO,
+                paymaster: None,
+                success: true,
+                actual_gas_used: U256::ZERO,
+            }],
+            ..Default::default()
+        })
+        .await;
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let OpPoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![(pool_hash, OpRemovalReason::SameNonceMined { mined_hash })]
+        );
     }
 
     #[tokio::test]

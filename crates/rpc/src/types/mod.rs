@@ -17,7 +17,7 @@ use rundler_provider::{FilterBlockOption, Log, TransactionReceipt};
 use rundler_types::{
     BlockTag, EntryPointVersion, UserOperationOptionalGas, UserOperationVariant,
     chain::ChainSpec,
-    pool::{PendingBundleInfo, PoolOperationStatus, Reputation},
+    pool::{DropReasonCode, DroppedOp, PendingBundleInfo, PoolOperationStatus, Reputation},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -356,6 +356,37 @@ pub(crate) struct RpcUserOperationStatus {
     pub(crate) valid_until: Option<U64>,
     pub(crate) valid_after: Option<U64>,
     pub(crate) pending_bundle: Option<RpcPendingBundleInfo>,
+    /// Why this bundler dropped the operation. Only set on an `unknown` status, and
+    /// omitted (not `null`) when there is no record, so responses without it are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drop_reason: Option<RpcDropReason>,
+}
+
+/// Why a user operation was dropped from the pool without being mined
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RpcDropReason {
+    pub(crate) code: DropReasonCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replaced_by: Option<B256>,
+    /// Unix seconds
+    pub(crate) dropped_at: U64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dropped_at_block: Option<U64>,
+}
+
+impl From<DroppedOp> for RpcDropReason {
+    fn from(op: DroppedOp) -> Self {
+        RpcDropReason {
+            code: op.code,
+            message: op.message,
+            replaced_by: op.replaced_by,
+            dropped_at: U64::from(op.dropped_at),
+            dropped_at_block: op.dropped_at_block.map(U64::from),
+        }
+    }
 }
 
 impl From<PendingBundleInfo> for RpcPendingBundleInfo {
@@ -389,6 +420,7 @@ impl From<PoolOperationStatus> for RpcUserOperationStatus {
                 status.valid_time_range.valid_after.seconds_since_epoch(),
             )),
             pending_bundle,
+            drop_reason: None,
         }
     }
 }
