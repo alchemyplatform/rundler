@@ -179,6 +179,26 @@ sol! {
 
         function estimateVerificationGas(EstimateGasArgs calldata args) external;
     }
+
+    /// The v0.6 entry point with a `simulateHandleOp` that returns its result instead of reverting
+    /// (`EntryPointSimulations.sol`), for state-gas simulations
+    #[allow(missing_docs)]
+    #[sol(rpc)]
+    #[derive(Default, Debug, PartialEq, Eq)]
+    interface IEntryPointSimulations {
+        /// The layout of v0.7 `IEntryPointSimulations.ExecutionResult`
+        struct SimulationResult {
+            uint256 preOpGas;
+            uint256 paid;
+            uint256 accountValidationData;
+            uint256 paymasterValidationData;
+            bool targetSuccess;
+            bytes targetResult;
+        }
+
+        function simulateHandleOpNoRevert(UserOperation calldata op, address target, bytes calldata targetCallData, bool skipPostOp)
+        external returns (SimulationResult memory);
+    }
 }
 
 sol!(
@@ -199,6 +219,19 @@ static __ENTRY_POINT_V0_6_DEPLOYED_BYTECODE: [u8; 23689] = {
 };
 pub static ENTRY_POINT_V0_6_DEPLOYED_BYTECODE: Bytes =
     Bytes::from_static(&__ENTRY_POINT_V0_6_DEPLOYED_BYTECODE);
+
+// EntryPointSimulations deployed bytecode
+static __ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE_HEX: &[u8] = include_bytes!(
+    "../contracts/out/v0_6/EntryPointSimulations.sol/EntryPointSimulations_deployedBytecode.txt"
+);
+static __ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE: [u8; 16946] = {
+    match const_hex::const_decode_to_array(__ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE_HEX) {
+        Ok(a) => a,
+        Err(_) => panic!("Failed to decode entry point simulations hex"),
+    }
+};
+pub static ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE: Bytes =
+    Bytes::from_static(&__ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE);
 
 // CallGasEstimationProxy deployed bytecode
 static __CALL_GAS_ESTIMATION_PROXY_V0_6_DEPLOYED_BYTECODE_HEX: &[u8] = include_bytes!(

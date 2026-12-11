@@ -234,8 +234,9 @@ pub trait SimulationProvider: Send + Sync {
     /// The returned override is `state_override` (the caller's) merged with the simulation's own,
     /// per account.
     ///
-    /// Errors on entry points without a non-reverting simulation (v0.6), whose state a top-level
-    /// revert would undo.
+    /// The call's return data has the layout of v0.7 `IEntryPointSimulations.ExecutionResult` for
+    /// every entry point version. v0.6, whose `simulateHandleOp` always reverts (undoing the state
+    /// to measure), uses a copy of its entry point with a variant that returns.
     fn get_state_gas_simulate_handle_op_call(
         &self,
         op: Self::UO,

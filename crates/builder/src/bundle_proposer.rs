@@ -1075,6 +1075,22 @@ where
                 continue;
             }
 
+            // Admission rejected a reservoir-mode op whose paymaster returns a postOp context
+            // where its entry point version does not support one (see
+            // `gas::reservoir_mode_supports_post_op`), but the paymaster may return one now.
+            if po.op.reservoir_gas.is_some()
+                && simulation.requires_post_op
+                && !gas::reservoir_mode_supports_post_op(op.entry_point_version())
+            {
+                self.emit(BuilderEvent::rejected_op(
+                    self.builder_tag.clone(),
+                    op.hash(),
+                    OpRejectionReason::ReservoirModePostOp,
+                ));
+                context.rejected_ops.push((op.into(), po.op.entity_infos));
+                continue;
+            }
+
             // if the bundle is at or past target, skip op and continue to finish processing any rejections
             if passed_target {
                 self.emit(BuilderEvent::skipped_op(
@@ -3280,6 +3296,49 @@ mod tests {
             }],
         );
         assert_eq!(u128::from(bundle.gas_estimate), reservoir_tx_gas());
+    }
+
+    /// A v0.6 reservoir-mode op whose paymaster returns a postOp context when revalidated is
+    /// rejected: v0.6 does not support one in reservoir mode.
+    #[tokio::test]
+    async fn test_reservoir_mode_post_op_rejected() {
+        let op = reservoir_op();
+        let bundle = mock_make_bundle_at(
+            vec![MockOp {
+                op: op.clone(),
+                simulation_result: Box::new(|| {
+                    Ok(SimulationResult {
+                        requires_post_op: true,
+                        ..Default::default()
+                    })
+                }),
+                perms: UserOperationPermissions::default(),
+                reservoir_gas: Some(RESERVOIR),
+            }],
+            vec![],
+            vec![],
+            vec![],
+            1000,
+            50,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+            vec![],
+            EntryPointVersion::V0_6,
+            ForkActivation::Never,
+            0,
+            // rejected before a bundle is simulated
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(bundle.ops_per_aggregator.is_empty());
+        assert_eq!(bundle.rejected_ops, vec![op]);
     }
 
     /// The node gives the simulation no reservoir (the probe finds none): the op would run out

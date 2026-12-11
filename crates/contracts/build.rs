@@ -74,6 +74,7 @@ fn generate_v0_6_bindings() -> Result<(), Box<dyn error::Error>> {
     )?;
 
     write_deployed_bytecode!("v0_6", CallGasEstimationProxy);
+    write_deployed_bytecode!("v0_6", EntryPointSimulations);
     write_deployed_bytecode!("v0_6", VerificationGasEstimationHelper);
 
     Ok(())

@@ -42,6 +42,9 @@ use super::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization, GasEstimationError,
     Metrics, Settings, VerificationGasEstimator, VerificationGasLimit,
     estimate_verification_gas::VerificationGasEstimatorSpecialization,
+    reservoir::{
+        GasFields, ReservoirArgs, ReservoirEstimator, ReservoirUserOperation, may_need_reservoir,
+    },
 };
 use crate::{
     GasEstimator as GasEstimatorTrait, VerificationGasEstimatorImpl,
@@ -59,6 +62,7 @@ pub struct GasEstimator<P, E, VGE, CGE, F> {
     verification_gas_estimator: VGE,
     call_gas_estimator: CGE,
     metrics: Metrics,
+    reservoir: ReservoirEstimator<P, E>,
 }
 
 #[async_trait::async_trait]
@@ -128,7 +132,8 @@ where
 
         let verification_future =
             self.estimate_verification_gas(&op, &full_op, block_hash, state_override.clone());
-        let call_future = self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override);
+        let call_future =
+            self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override.clone());
         let pvg_state_future = gas::load_pvg_state(
             &chain_spec,
             &self.provider,
@@ -153,7 +158,33 @@ where
             &chain_spec,
             &pvg_state,
         );
-        let call_gas_limit = call_gas_limit_result?;
+
+        // An op whose execution plus state gas does not fit under the 2^24 cap fails the
+        // metered estimate; it may still fit in reservoir mode.
+        let reservoir = self
+            .reservoir_mode_possible(&op, &chain_spec, block_timestamp)
+            .then(|| ReservoirArgs {
+                op: &op,
+                full_op: &full_op,
+                chain_spec: &chain_spec,
+                block_hash,
+                state_override: &state_override,
+                da_gas,
+                pvg_state,
+                verification_gas_limit,
+                paymaster_verification_gas_limit: 0,
+            });
+        let call_gas_limit = match call_gas_limit_result {
+            Ok(call_gas_limit) => call_gas_limit,
+            Err(error) => {
+                return match reservoir {
+                    Some(args) if may_need_reservoir(&error) => {
+                        self.reservoir_fallback(args, error).await
+                    }
+                    _ => Err(error),
+                };
+            }
+        };
 
         // Calculate the final PVG now that we have all gas limits
         let pre_verification_gas = if op.pre_verification_gas.is_some_and(|pvg| pvg != 0) {
@@ -187,7 +218,7 @@ where
         };
 
         // Verify total gas limit
-        let op_with_gas = UserOperationBuilder::from_uo(full_op, &chain_spec)
+        let op_with_gas = UserOperationBuilder::from_uo(full_op.clone(), &chain_spec)
             .verification_gas_limit(verification_gas_limit)
             .call_gas_limit(call_gas_limit)
             .pre_verification_gas(pre_verification_gas)
@@ -198,10 +229,14 @@ where
         let gas_limit =
             op_with_gas.bundle_computation_gas_limit_with_post_op(&chain_spec, Some(1), true);
         if gas_limit > self.settings.max_bundle_execution_gas {
-            return Err(GasEstimationError::GasTotalTooLarge(
+            let error = GasEstimationError::GasTotalTooLarge(
                 gas_limit,
                 self.settings.max_bundle_execution_gas,
-            ));
+            );
+            return match reservoir {
+                Some(args) => self.reservoir_fallback(args, error).await,
+                None => Err(error),
+            };
         } else if op_with_gas.calldata_floor_gas_limit(&chain_spec)
             > self.settings.max_bundle_execution_gas
         {
@@ -276,8 +311,11 @@ where
             settings,
             CallGasEstimatorSpecializationV06 {
                 chain_spec: chain_spec.clone(),
+                entry_point_bytecode: ENTRY_POINT_V0_6_DEPLOYED_BYTECODE.clone(),
+                keep_paymaster: false,
             },
         );
+        let reservoir = ReservoirEstimator::new(provider.clone(), entry_point.clone(), settings);
         Self {
             chain_spec,
             provider,
@@ -287,6 +325,7 @@ where
             verification_gas_estimator,
             call_gas_estimator,
             metrics: Metrics::default(),
+            reservoir,
         }
     }
 }
@@ -299,6 +338,73 @@ where
     CGE: CallGasEstimator<UO = UserOperation>,
     F: FeeEstimator,
 {
+    /// True if a failed metered estimate of `op` may be retried in reservoir mode: Glamsterdam
+    /// is active, and rundler estimates the call gas limit and PVG itself.
+    fn reservoir_mode_possible(
+        &self,
+        op: &UserOperationOptionalGas,
+        chain_spec: &ChainSpec,
+        block_timestamp: u64,
+    ) -> bool {
+        chain_spec.reservoir_mode_enabled_at(block_timestamp)
+            && self.settings.max_reservoir_gas > 0
+            && op.call_gas_limit.is_none_or(|limit| limit == 0)
+            && op.pre_verification_gas.is_none_or(|pvg| pvg == 0)
+            && op.aggregator.is_none()
+    }
+
+    /// Reservoir mode for an op whose metered estimate failed with `error`. An op whose paymaster
+    /// returns a postOp context gets `error` instead: v0.6 does not support it in reservoir mode
+    /// (see [`gas::reservoir_mode_supports_post_op`]). The check runs under the reservoir-mode
+    /// permit and deadline.
+    async fn reservoir_fallback(
+        &self,
+        args: ReservoirArgs<'_, UserOperation>,
+        error: GasEstimationError,
+    ) -> Result<GasEstimate, GasEstimationError> {
+        self.reservoir
+            .estimate_reservoir_mode(args, error, async |args| {
+                gas::reservoir_mode_supports_post_op(args.full_op.entry_point_version())
+                    || !<UserOperation as ReservoirUserOperation>::has_paymaster(args.op)
+                    || self.paymaster_skips_post_op(args).await
+            })
+            .await
+    }
+
+    /// Whether the op's paymaster returns no postOp context, from `simulateValidation` at fees of
+    /// 0, which need no prefund. It runs on chain state without the caller's state override, as
+    /// admission will. False if that cannot be told.
+    async fn paymaster_skips_post_op(&self, args: &ReservoirArgs<'_, UserOperation>) -> bool {
+        let op = UserOperationBuilder::from_uo(args.full_op.clone(), args.chain_spec)
+            .verification_gas_limit(args.verification_gas_limit)
+            .max_fee_per_gas(0)
+            .max_priority_fee_per_gas(0)
+            .build();
+        match self
+            .entry_point
+            .simulate_validation(op, Some(args.block_hash.into()))
+            .await
+        {
+            Ok(Ok(output)) if output.return_info.paymaster_context.is_empty() => true,
+            Ok(Ok(_)) => {
+                tracing::debug!("reservoir mode not used: the paymaster returns a postOp context");
+                false
+            }
+            Ok(Err(revert)) => {
+                tracing::debug!(
+                    "reservoir mode not used: validation reverted when checking for a postOp context: {revert}"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "reservoir mode not used: could not check for a postOp context: {error:#}"
+                );
+                false
+            }
+        }
+    }
+
     fn check_provided_limits(
         &self,
         optional_op: &UserOperationOptionalGas,
@@ -437,6 +543,13 @@ where
 #[derive(Debug, Clone)]
 pub struct CallGasEstimatorSpecializationV06 {
     chain_spec: ChainSpec,
+    /// The entry point code behind the proxy: the real entry point's for the metered estimate,
+    /// `EntryPointSimulations` for reservoir mode's simulations
+    entry_point_bytecode: Bytes,
+    /// Whether the op keeps its paymaster. Reservoir mode's simulations skip postOp, so the
+    /// paymaster's validation draws on the reservoir before the call, as onchain. The real entry
+    /// point would run postOp after the call, so the metered search drops the paymaster.
+    keep_paymaster: bool,
 }
 
 impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV06 {
@@ -452,7 +565,7 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV06 {
         state_override.insert(
             moved_entry_point_address,
             AccountOverride {
-                code: Some(ENTRY_POINT_V0_6_DEPLOYED_BYTECODE.clone()),
+                code: Some(self.entry_point_bytecode.clone()),
                 ..Default::default()
             },
         );
@@ -468,11 +581,11 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV06 {
     }
 
     fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO {
-        UserOperationBuilder::from_uo(op, &self.chain_spec)
-            .clear_paymaster()
-            .call_gas_limit(0)
-            .max_fee_per_gas(0)
-            .build()
+        let mut builder = UserOperationBuilder::from_uo(op, &self.chain_spec);
+        if !self.keep_paymaster {
+            builder = builder.clear_paymaster();
+        }
+        builder.call_gas_limit(0).max_fee_per_gas(0).build()
     }
 
     fn get_estimate_call_gas_calldata(
@@ -507,6 +620,86 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV06 {
         });
 
         call.abi_encode().into()
+    }
+}
+
+impl ReservoirUserOperation for UserOperation {
+    type CallGasSpecialization = CallGasEstimatorSpecializationV06;
+
+    /// 15,781 measured on Sepolia for a deployed sender (19,136 with a paymaster). An op with
+    /// initCode uses about 2,500 less: the entry point's prelude then skips the sender, whose
+    /// first (cold) access falls in validation, which it meters.
+    const SIMULATION_UNMETERED_GAS: u128 = 13_000;
+
+    fn call_gas_specialization(
+        chain_spec: &ChainSpec,
+        simulations_bytecode: Bytes,
+    ) -> CallGasEstimatorSpecializationV06 {
+        CallGasEstimatorSpecializationV06 {
+            chain_spec: chain_spec.clone(),
+            entry_point_bytecode: simulations_bytecode,
+            keep_paymaster: true,
+        }
+    }
+
+    fn max_fill(op: &UserOperationOptionalGas, chain_spec: &ChainSpec) -> Self {
+        op.max_fill(chain_spec)
+    }
+
+    fn has_paymaster(op: &UserOperationOptionalGas) -> bool {
+        op.paymaster_and_data.len() >= 20
+    }
+
+    fn given_post_op_gas_limit(_op: &UserOperationOptionalGas) -> u128 {
+        0
+    }
+
+    fn estimated_paymaster_verification_gas_limit(
+        _op: &UserOperationOptionalGas,
+        _paymaster_verification_gas_limit: u128,
+    ) -> Option<u128> {
+        None
+    }
+
+    fn optional_gas(&self) -> UserOperationOptionalGas {
+        UserOperationOptionalGas::from(self)
+    }
+
+    fn reservoir_paymaster_verification_gas_limit(&self) -> u128 {
+        0
+    }
+
+    /// Validation's verification gas limit, and the one `innerHandleOp` requires to be left
+    /// before the call for every op (`gasleft() >= callGasLimit + verificationGasLimit + 5000`)
+    fn simulation_verification_gas(
+        verification_gas_limit: u128,
+        _paymaster_verification_gas_limit: u128,
+    ) -> u128 {
+        2 * verification_gas_limit
+    }
+
+    fn with_gas(self, chain_spec: &ChainSpec, gas: GasFields) -> Self {
+        let mut builder = UserOperationBuilder::from_uo(self, chain_spec);
+        if let Some(pre_verification_gas) = gas.pre_verification_gas {
+            builder = builder.pre_verification_gas(pre_verification_gas);
+        }
+        if let Some(verification_gas_limit) = gas.verification_gas_limit {
+            builder = builder.verification_gas_limit(verification_gas_limit);
+        }
+        if let Some(call_gas_limit) = gas.call_gas_limit {
+            builder = builder.call_gas_limit(call_gas_limit);
+        }
+        if let Some(fee_per_gas) = gas.fee_per_gas {
+            builder = builder
+                .max_fee_per_gas(fee_per_gas)
+                .max_priority_fee_per_gas(fee_per_gas);
+        }
+        builder.build()
+    }
+
+    /// v0.6 charges no penalty on unused gas: `actualGasUsed` is what it metered
+    fn metered_gas(actual_gas_used: u128, _pre_op_gas: u128, _execution_gas_limit: u128) -> u128 {
+        actual_gas_used
     }
 }
 
@@ -590,14 +783,20 @@ mod tests {
     use alloy_sol_types::{Revert, SolError, SolValue};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use rundler_contracts::{
-        common::EstimationTypes::*, v0_6::UserOperation as ContractUserOperation,
+        common::EstimationTypes::*,
+        v0_6::{
+            ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE,
+            IEntryPointSimulations::{SimulationResult, simulateHandleOpNoRevertCall},
+            UserOperation as ContractUserOperation,
+        },
     };
     use rundler_provider::{
         DepositInfo, ExecutionResult, GasUsedResult, MockEntryPointV0_6, MockEvmProvider,
         MockFeeEstimator, ProviderError,
     };
     use rundler_types::{
-        GasFees, PvgState,
+        GasFees, PvgState, StakeInfo, TX_MAX_GAS_LIMIT, ValidationOutput, ValidationReturnInfo,
+        ValidationRevert,
         da::DAGasOracleType,
         v0_6::{UserOperation, UserOperationOptionalGas, UserOperationRequiredFields},
     };
@@ -607,8 +806,13 @@ mod tests {
     use crate::{
         VerificationGasEstimatorImpl,
         estimation::{
-            CALL_GAS_BUFFER_VALUE, ESTIMATION_ETH_CALL_HISTOGRAMS, VERIFICATION_GAS_BUFFER_PERCENT,
+            CALL_GAS_BUFFER_VALUE, ESTIMATION_ETH_CALL_HISTOGRAMS, SponsoredReservoir,
+            VERIFICATION_GAS_BUFFER_PERCENT,
             estimate_call_gas::PROXY_IMPLEMENTATION_ADDRESS_MARKER,
+            reservoir::test_utils::{
+                self, DEPLOY_24KB_EXECUTION_GAS, DEPLOY_24KB_STATE_GAS, OpModel, ProxyCall,
+                buffered, deploy_24kb, reservoir_chain_spec, reservoir_settings,
+            },
         },
         simulation::v0_6::REQUIRED_VERIFICATION_GAS_LIMIT_BUFFER,
     };
@@ -1932,5 +2136,494 @@ mod tests {
             }
         }
         assert_eq!(vec![PROXY_TARGET_OFFSET], offsets);
+    }
+
+    // ---- reservoir mode ----
+
+    const RESERVOIR_SENDER: Address = Address::with_last_byte(0x5e);
+    const RESERVOIR_PAYMASTER: Address = Address::with_last_byte(0xaa);
+
+    /// Mocks for one reservoir-mode fallback: the `eth_simulateV1` calls from `model`. Returns
+    /// how many simulations ran.
+    fn reservoir_mocks(
+        model: OpModel,
+    ) -> (
+        MockEntryPointV0_6,
+        MockEvmProvider,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (mut entry, mut provider) = create_base_config();
+        entry
+            .expect_get_simulations_bytecode()
+            .return_const(ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE.clone());
+        entry
+            .expect_get_state_gas_simulate_handle_op_call()
+            .returning(
+                |op, skip_post_op, target, target_call_data, gas, state_override| {
+                    test_utils::state_gas_call(
+                        skip_post_op,
+                        target,
+                        target_call_data,
+                        gas,
+                        state_override,
+                        op.call_gas_limit(),
+                        // postOp runs within the verification gas limit
+                        0,
+                        // validation, and the verification gas limit `innerHandleOp` requires
+                        // before the call
+                        2 * op.verification_gas_limit(),
+                    )
+                },
+            );
+        let simulations =
+            test_utils::mock_simulations::<UserOperation>(&mut provider, model, decode_proxy_call);
+        (entry, provider, simulations)
+    }
+
+    fn decode_proxy_call(input: &Bytes) -> ProxyCall {
+        match CallGasEstimationProxyCalls::abi_decode(input).unwrap() {
+            CallGasEstimationProxyCalls::estimateCallGas(call) => ProxyCall::EstimateCallGas {
+                max_gas: call.args.maxGas.to(),
+            },
+            CallGasEstimationProxyCalls::testCallGas(call) => ProxyCall::TestCallGas {
+                call_gas_limit: call.callGasLimit.to(),
+            },
+        }
+    }
+
+    fn reservoir_op() -> UserOperationOptionalGas {
+        UserOperationOptionalGas {
+            sender: RESERVOIR_SENDER,
+            ..demo_user_op_optional_gas(None)
+        }
+    }
+
+    async fn run_reservoir(
+        entry: MockEntryPointV0_6,
+        provider: MockEvmProvider,
+        op: UserOperationOptionalGas,
+        verification_gas_limit: u128,
+    ) -> Result<GasEstimate, GasEstimationError> {
+        run_reservoir_with_settings(
+            entry,
+            provider,
+            op,
+            verification_gas_limit,
+            reservoir_settings(),
+        )
+        .await
+    }
+
+    /// The reservoir-mode fallback of `op`, after a metered estimate that failed with
+    /// `CallGasLimitTooLow(1)`
+    async fn run_reservoir_with_settings(
+        entry: MockEntryPointV0_6,
+        provider: MockEvmProvider,
+        op: UserOperationOptionalGas,
+        verification_gas_limit: u128,
+        settings: Settings,
+    ) -> Result<GasEstimate, GasEstimationError> {
+        let chain_spec = reservoir_chain_spec();
+        let estimator = create_custom_estimator(
+            chain_spec.clone(),
+            provider,
+            MockFeeEstimator::new(),
+            entry,
+            settings,
+        );
+        let full_op = op
+            .clone()
+            .into_user_operation_builder(
+                &chain_spec,
+                settings.max_bundle_execution_gas,
+                settings.max_verification_gas,
+            )
+            .pre_verification_gas(0)
+            .build();
+        let args = ReservoirArgs {
+            op: &op,
+            full_op: &full_op,
+            chain_spec: &chain_spec,
+            block_hash: B256::ZERO,
+            state_override: &StateOverride::default(),
+            da_gas: 0,
+            pvg_state: PvgState {
+                sender_deposit_is_zero: Some(false),
+                authority: None,
+            },
+            verification_gas_limit,
+            paymaster_verification_gas_limit: 0,
+        };
+        estimator
+            .reservoir_fallback(args, GasEstimationError::CallGasLimitTooLow(1))
+            .await
+    }
+
+    /// `simulateValidation` (run without a prefund) shows the paymaster returning
+    /// `paymaster_context`
+    fn expect_paymaster_context(entry: &mut MockEntryPointV0_6, paymaster_context: Bytes) {
+        entry.expect_simulate_validation().returning(move |op, _| {
+            assert_eq!(op.max_fee_per_gas(), 0, "checked without a prefund");
+            Ok(Ok(ValidationOutput {
+                return_info: ValidationReturnInfo {
+                    paymaster_context: paymaster_context.clone(),
+                    ..Default::default()
+                },
+                sender_info: StakeInfo::default(),
+                factory_info: StakeInfo::default(),
+                paymaster_info: StakeInfo::default(),
+                aggregator_info: None,
+            }))
+        });
+    }
+
+    fn paymaster_op() -> UserOperationOptionalGas {
+        UserOperationOptionalGas {
+            paymaster_and_data: Bytes::copy_from_slice(RESERVOIR_PAYMASTER.as_slice()),
+            ..reservoir_op()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reservoir_mode_estimate() {
+        let (entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+
+        let estimate = run_reservoir(entry, provider, reservoir_op(), 100_000)
+            .await
+            .unwrap();
+
+        // CGL covers execution only; VGL is the metered estimate; PVG carries S.
+        assert_eq!(estimate.call_gas_limit, buffered(DEPLOY_24KB_EXECUTION_GAS));
+        assert_eq!(estimate.verification_gas_limit, 100_000);
+        assert!(estimate.pre_verification_gas > u128::from(DEPLOY_24KB_STATE_GAS));
+        assert!(
+            estimate.pre_verification_gas < u128::from(DEPLOY_24KB_STATE_GAS) + 200_000,
+            "PVG should be base + S, got {}",
+            estimate.pre_verification_gas
+        );
+        assert_eq!(estimate.paymaster_verification_gas_limit, None);
+        // S, the call gas search at R = S, and the check with postOp
+        assert_eq!(simulations.load(Ordering::Relaxed), 3);
+    }
+
+    /// A paymaster op's estimate has no paymaster limits on v0.6, whose paymaster shares the
+    /// verification gas limit.
+    #[tokio::test]
+    async fn test_reservoir_mode_estimate_with_paymaster() {
+        let (mut entry, provider, _) = reservoir_mocks(deploy_24kb());
+        expect_paymaster_context(&mut entry, Bytes::new());
+
+        let estimate = run_reservoir(entry, provider, paymaster_op(), 1_300_000)
+            .await
+            .unwrap();
+
+        assert_eq!(estimate.call_gas_limit, buffered(DEPLOY_24KB_EXECUTION_GAS));
+        assert_eq!(estimate.verification_gas_limit, 1_300_000);
+        assert!(estimate.pre_verification_gas > u128::from(DEPLOY_24KB_STATE_GAS));
+        assert_eq!(estimate.paymaster_verification_gas_limit, None);
+    }
+
+    /// A paymaster that returns a postOp context keeps a v0.6 op out of reservoir mode (see
+    /// `gas::reservoir_mode_supports_post_op`): the metered error is returned, and no reservoir
+    /// simulation runs.
+    #[tokio::test]
+    async fn test_reservoir_mode_not_for_paymaster_with_post_op() {
+        let (mut entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        expect_paymaster_context(&mut entry, Bytes::from_static(&[1]));
+
+        let error = run_reservoir(entry, provider, paymaster_op(), 1_300_000)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, GasEstimationError::CallGasLimitTooLow(1)));
+        assert_eq!(simulations.load(Ordering::Relaxed), 0);
+    }
+
+    /// Validation reverts when checking for a postOp context: it cannot be told, so the op keeps
+    /// the metered error.
+    #[tokio::test]
+    async fn test_reservoir_mode_not_for_paymaster_failing_validation() {
+        let (mut entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        entry.expect_simulate_validation().returning(|_, _| {
+            Ok(Err(ValidationRevert::EntryPoint(
+                "AA33 reverted (or OOG)".to_string(),
+            )))
+        });
+
+        let error = run_reservoir(entry, provider, paymaster_op(), 1_300_000)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, GasEstimationError::CallGasLimitTooLow(1)));
+        assert_eq!(simulations.load(Ordering::Relaxed), 0);
+    }
+
+    /// The postOp context check is part of the fallback, so it needs a reservoir-mode permit as
+    /// the simulations do: with none free, `simulateValidation` does not run, and the op keeps
+    /// the metered error.
+    #[tokio::test]
+    async fn test_reservoir_mode_post_op_check_needs_a_permit() {
+        let (mut entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        entry.expect_simulate_validation().never();
+        let settings = Settings {
+            max_concurrent_reservoir_estimations: 0,
+            ..reservoir_settings()
+        };
+
+        let error =
+            run_reservoir_with_settings(entry, provider, paymaster_op(), 1_300_000, settings)
+                .await
+                .unwrap_err();
+
+        assert!(matches!(error, GasEstimationError::CallGasLimitTooLow(1)));
+        assert_eq!(simulations.load(Ordering::Relaxed), 0);
+    }
+
+    /// With `max_bundle_execution_gas` at 2^24, the most call gas is bounded by what a simulation
+    /// can give the sender, after holding back two verification gas limits: validation's, and the
+    /// one `innerHandleOp` requires to be left before the call. Holding back one, the measurement
+    /// at the most call gas would revert with AA95 (the mock asserts it would not).
+    #[tokio::test]
+    async fn test_reservoir_mode_holds_back_two_verification_gas_limits() {
+        let (entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        let settings = Settings {
+            max_bundle_execution_gas: u128::from(TX_MAX_GAS_LIMIT),
+            ..reservoir_settings()
+        };
+
+        let estimate =
+            run_reservoir_with_settings(entry, provider, reservoir_op(), 2_000_000, settings)
+                .await
+                .unwrap();
+
+        assert_eq!(estimate.call_gas_limit, buffered(DEPLOY_24KB_EXECUTION_GAS));
+        assert_eq!(simulations.load(Ordering::Relaxed), 3);
+    }
+
+    /// `estimate_op_gas` of an op whose metered call gas search ends in `result`, for the
+    /// reservoir-mode fallback
+    async fn estimate_op_gas_after_call_gas_search(
+        result: Bytes,
+    ) -> (
+        Result<GasEstimate, GasEstimationError>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (mut entry, mut provider, simulations) = reservoir_mocks(deploy_24kb());
+        provider
+            .expect_get_latest_block_hash_number_and_timestamp()
+            .returning(|| Ok((B256::ZERO, 0, 0)));
+        // the PVG state's read of the sender's deposit
+        entry.expect_get_deposit_info().returning(|_, _| {
+            Ok(DepositInfo {
+                deposit: U256::from(1),
+                staked: false,
+                stake: U256::ZERO,
+                unstake_delay_sec: 0,
+                withdraw_time: 0,
+            })
+        });
+        entry
+            .expect_simulate_handle_op_estimate_gas()
+            .returning(move |_, _, _, _, _| {
+                Ok(Ok(ExecutionResult {
+                    target_result: result.clone(),
+                    ..Default::default()
+                }))
+            });
+        let estimator = create_custom_estimator(
+            reservoir_chain_spec(),
+            provider,
+            MockFeeEstimator::new(),
+            entry,
+            reservoir_settings(),
+        );
+        let op = UserOperationOptionalGas {
+            verification_gas_limit: Some(100_000),
+            ..reservoir_op()
+        };
+
+        let estimate = estimator
+            .estimate_op_gas(op, StateOverride::default())
+            .await;
+        (estimate, simulations)
+    }
+
+    /// The metered call gas search reverts at the most call gas, as a large deploy's does under
+    /// Glamsterdam: `estimate_op_gas` falls back to reservoir mode.
+    #[tokio::test]
+    async fn test_estimate_op_gas_falls_back_when_call_gas_search_reverts() {
+        let (estimate, simulations) = estimate_op_gas_after_call_gas_search(
+            EstimateGasRevertAtMax {
+                revertData: Bytes::new(),
+            }
+            .abi_encode()
+            .into(),
+        )
+        .await;
+
+        let estimate = estimate.unwrap();
+        assert_eq!(estimate.call_gas_limit, buffered(DEPLOY_24KB_EXECUTION_GAS));
+        assert_eq!(estimate.verification_gas_limit, 100_000);
+        assert!(estimate.pre_verification_gas > u128::from(DEPLOY_24KB_STATE_GAS));
+        assert_eq!(simulations.load(Ordering::Relaxed), 3);
+    }
+
+    /// The metered estimate's limits do not fit `max_bundle_execution_gas`: `estimate_op_gas`
+    /// falls back to reservoir mode.
+    #[tokio::test]
+    async fn test_estimate_op_gas_falls_back_when_total_too_large() {
+        let (estimate, simulations) = estimate_op_gas_after_call_gas_search(
+            EstimateGasResult {
+                gas: U256::from(reservoir_settings().max_bundle_execution_gas),
+                numRounds: U256::from(1),
+            }
+            .abi_encode()
+            .into(),
+        )
+        .await;
+
+        let estimate = estimate.unwrap();
+        assert_eq!(estimate.call_gas_limit, buffered(DEPLOY_24KB_EXECUTION_GAS));
+        assert!(estimate.pre_verification_gas > u128::from(DEPLOY_24KB_STATE_GAS));
+        assert_eq!(simulations.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn test_sponsored_reservoir_found_at_signed_call_gas() {
+        let (mut entry, provider, simulations) = reservoir_mocks(deploy_24kb());
+        // v0.6 keeps the deposit in a slot it shares with the stake
+        entry.expect_get_deposit_info().returning(|_, _| {
+            Ok(DepositInfo {
+                deposit: U256::from(1),
+                staked: false,
+                stake: U256::ZERO,
+                unstake_delay_sec: 0,
+                withdraw_time: 0,
+            })
+        });
+        let chain_spec = reservoir_chain_spec();
+        let settings = reservoir_settings();
+        let estimator = create_custom_estimator(
+            chain_spec.clone(),
+            provider,
+            MockFeeEstimator::new(),
+            entry,
+            settings,
+        );
+        let op = UserOperationBuilder::from_uo(demo_user_op(), &chain_spec)
+            .call_gas_limit(buffered(DEPLOY_24KB_EXECUTION_GAS))
+            .verification_gas_limit(100_000)
+            .max_fee_per_gas(0)
+            .max_priority_fee_per_gas(0)
+            .pre_verification_gas(0)
+            .build();
+
+        let reservoir = estimator
+            .reservoir
+            .sponsored_reservoir_gas(&op, &chain_spec, B256::ZERO)
+            .await
+            .unwrap();
+
+        // The call gas limit covers execution only, so the reservoir carries the state: the
+        // measured state gas passes, without a search.
+        assert_eq!(
+            reservoir,
+            SponsoredReservoir::Reservoir(u128::from(DEPLOY_24KB_STATE_GAS))
+        );
+        // the run without a reservoir, the measurement, and the run at it
+        assert_eq!(simulations.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn test_reservoir_mode_possible() {
+        let (entry, provider) = create_base_config();
+        let estimator = create_custom_estimator(
+            ChainSpec::default(),
+            provider,
+            MockFeeEstimator::new(),
+            entry,
+            reservoir_settings(),
+        );
+        let glamsterdam = reservoir_chain_spec();
+        let op = demo_user_op_optional_gas(None);
+
+        assert!(estimator.reservoir_mode_possible(&op, &glamsterdam, 0));
+        assert!(!estimator.reservoir_mode_possible(&op, &ChainSpec::default(), 0));
+
+        let mut with_call_gas = op.clone();
+        with_call_gas.call_gas_limit = Some(100_000);
+        assert!(!estimator.reservoir_mode_possible(&with_call_gas, &glamsterdam, 0));
+
+        let mut with_pvg = op.clone();
+        with_pvg.pre_verification_gas = Some(100_000);
+        assert!(!estimator.reservoir_mode_possible(&with_pvg, &glamsterdam, 0));
+    }
+
+    /// Reservoir mode decodes v0.6 `EntryPointSimulations` results as v0.7 `ExecutionResult`s.
+    #[test]
+    fn test_simulation_result_decodes_as_v0_7_execution_result() {
+        let result = SimulationResult {
+            preOpGas: U256::from(1),
+            paid: U256::from(2),
+            accountValidationData: U256::from(3),
+            paymasterValidationData: U256::from(4),
+            targetSuccess: true,
+            targetResult: Bytes::from_static(&[5, 6]),
+        };
+        let encoded = simulateHandleOpNoRevertCall::abi_encode_returns(&result);
+        let decoded = rundler_contracts::v0_7::IEntryPointSimulations::simulateHandleOpCall::abi_decode_returns(&encoded).unwrap();
+        assert_eq!(decoded.preOpGas, result.preOpGas);
+        assert_eq!(decoded.paid, result.paid);
+        assert_eq!(decoded.accountValidationData, result.accountValidationData);
+        assert_eq!(
+            decoded.paymasterValidationData,
+            result.paymasterValidationData
+        );
+        assert_eq!(decoded.targetSuccess, result.targetSuccess);
+        assert_eq!(decoded.targetResult, result.targetResult);
+    }
+
+    /// Reservoir mode's call gas searches keep the op's paymaster, whose validation draws on the
+    /// reservoir as onchain; the metered search drops it.
+    #[test]
+    fn test_reservoir_call_gas_search_keeps_paymaster() {
+        let chain_spec = ChainSpec::default();
+        let op = UserOperationBuilder::from_uo(demo_user_op(), &chain_spec)
+            .paymaster_and_data(Bytes::copy_from_slice(RESERVOIR_PAYMASTER.as_slice()))
+            .build();
+        let reservoir = UserOperation::call_gas_specialization(
+            &chain_spec,
+            ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE.clone(),
+        );
+        let callless = reservoir.get_op_with_no_call_gas(op.clone());
+        assert_eq!(callless.paymaster(), Some(RESERVOIR_PAYMASTER));
+        assert_eq!(callless.call_gas_limit(), 0);
+        assert_eq!(callless.max_fee_per_gas(), 0);
+
+        let metered = CallGasEstimatorSpecializationV06 {
+            chain_spec: chain_spec.clone(),
+            entry_point_bytecode: ENTRY_POINT_V0_6_DEPLOYED_BYTECODE.clone(),
+            keep_paymaster: false,
+        };
+        assert_eq!(metered.get_op_with_no_call_gas(op).paymaster(), None);
+    }
+
+    /// Reservoir mode's call gas search runs `EntryPointSimulations` behind the call gas proxy.
+    #[test]
+    fn test_reservoir_call_gas_proxy_runs_entry_point_simulations() {
+        let specialization = UserOperation::call_gas_specialization(
+            &ChainSpec::default(),
+            ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE.clone(),
+        );
+        let mut state_override = StateOverride::default();
+        specialization.add_proxy_to_overrides(Address::ZERO, &mut state_override);
+        let moved_code = state_override
+            .iter()
+            .find(|(address, _)| !address.is_zero())
+            .and_then(|(_, account)| account.code.clone());
+        assert_eq!(
+            moved_code,
+            Some(ENTRY_POINT_SIMULATIONS_V0_6_DEPLOYED_BYTECODE.clone())
+        );
     }
 }
