@@ -78,6 +78,8 @@ export interface ExitInfo {
   type: 'REVERT' | 'RETURN'
   gasUsed: number
   data: string
+  // set on the top-level exit when its data is longer than the recorded part
+  truncated?: boolean
 }
 
 export interface TopLevelCallInfo {
@@ -153,6 +155,9 @@ interface BundlerCollectorTracer extends LogTracer<BundlerTracerResult>, Bundler
  */
 ((): BundlerCollectorTracer => {
   const CALL_OPCODES = new Set(['CALL', 'CALLCODE', 'DELEGATECALL', 'STATICCALL'])
+  // MODIFICATION: the top-level exit data holds the full validation result, so it needs a
+  // larger limit than nested calls. Must match MAX_TOP_LEVEL_EXIT_DATA_BYTES in context.rs.
+  const MAX_TOP_LEVEL_EXIT_DATA_BYTES = 65536
   return {
     callsFromEntryPoint: [],
     currentLevel: null as any,
@@ -279,12 +284,14 @@ interface BundlerCollectorTracer extends LogTracer<BundlerTracerResult>, Bundler
           // from opcode
           const ofs = parseInt(log.stack.peek(0).toString())
           const len = parseInt(log.stack.peek(1).toString())
-          const data = toHex(log.memory.slice(ofs, ofs + len)).slice(0, 4000)
+          const truncated = len > MAX_TOP_LEVEL_EXIT_DATA_BYTES
+          const data = toHex(log.memory.slice(ofs, ofs + Math.min(len, MAX_TOP_LEVEL_EXIT_DATA_BYTES)))
           // this.debug.push(opcode + ' ' + data)
           this.calls.push({
             type: opcode,
             gasUsed: 0,
-            data
+            data,
+            truncated
           })
         }
         // NOTE: flushing all history after RETURN
