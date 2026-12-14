@@ -1248,8 +1248,15 @@ where
         }
 
         for paymaster in paymasters_to_reject {
+            let rejection = OpRejection::new(
+                OpRejectionKind::FailedInBundle,
+                format!(
+                    "{} deposit is too low to pay for the operations in the bundle",
+                    paymaster.entity.describe()
+                ),
+            );
             // No need to update aggregator signatures because we haven't computed them yet.
-            let _ = context.reject_entity(paymaster.entity, paymaster.is_staked);
+            let _ = context.reject_entity(paymaster.entity, paymaster.is_staked, rejection);
         }
 
         self.compute_all_aggregator_signatures(&mut context).await;
@@ -1360,8 +1367,9 @@ where
         context: &mut ProposalContext<EP::UO>,
         entity: Entity,
         is_staked: bool,
+        rejection: OpRejection,
     ) {
-        let changed_aggregators = context.reject_entity(entity, is_staked);
+        let changed_aggregators = context.reject_entity(entity, is_staked, rejection);
         self.compute_aggregator_signatures(context, &changed_aggregators)
             .await;
     }
@@ -1500,8 +1508,15 @@ where
                 info!(
                     "Rejected aggregator {aggregator:?} because its signature validation failed during gas estimation."
                 );
-                self.reject_entity(context, Entity::aggregator(aggregator), true)
-                    .await;
+                let entity = Entity::aggregator(aggregator);
+                let rejection = OpRejection::new(
+                    OpRejectionKind::FailedInBundle,
+                    format!(
+                        "{} failed signature validation during bundle simulation",
+                        entity.describe()
+                    ),
+                );
+                self.reject_entity(context, entity, true, rejection).await;
                 Ok(None)
             }
             HandleOpsOut::PostOpRevert => {
@@ -1786,16 +1801,15 @@ where
                 info!(
                     "Rejected op because it failed during gas estimation with factory {factory:?} error {message}."
                 );
-                self.reject_entity(
-                    context,
-                    Entity::factory(factory),
-                    op_with_sim
-                        .simulation
-                        .entity_infos
-                        .factory
-                        .is_some_and(|f| f.is_staked),
-                )
-                .await;
+                let is_staked = op_with_sim
+                    .simulation
+                    .entity_infos
+                    .factory
+                    .is_some_and(|f| f.is_staked);
+                let entity = Entity::factory(factory);
+                let rejection = entity_rejection(entity, &message);
+                self.reject_entity(context, entity, is_staked, rejection)
+                    .await;
             }
             // Entrypoint error codes that we want to reject the paymaster for.
             // Note: AA32 is not included as this is a time expiry error.
@@ -1807,16 +1821,15 @@ where
                 info!(
                     "Rejected op because it failed during gas estimation with a paymaster {paymaster:?} error {message}."
                 );
-                self.reject_entity(
-                    context,
-                    Entity::paymaster(paymaster),
-                    op_with_sim
-                        .simulation
-                        .entity_infos
-                        .paymaster
-                        .is_some_and(|p| p.is_staked),
-                )
-                .await;
+                let is_staked = op_with_sim
+                    .simulation
+                    .entity_infos
+                    .paymaster
+                    .is_some_and(|p| p.is_staked);
+                let entity = Entity::paymaster(paymaster);
+                let rejection = entity_rejection(entity, &message);
+                self.reject_entity(context, entity, is_staked, rejection)
+                    .await;
             }
             _ => {
                 info!(
@@ -2166,6 +2179,17 @@ impl<UO> OpWithSimulation<UO> {
     }
 }
 
+/// Reason for ops rejected because an entity they use was rejected after another op failed
+fn entity_rejection(entity: Entity, message: &str) -> OpRejection {
+    OpRejection::new(
+        OpRejectionKind::FailedInBundle,
+        format!(
+            "{} was rejected after an operation using it failed in bundle simulation: {message}",
+            entity.describe()
+        ),
+    )
+}
+
 /// A struct used internally to represent the current state of a proposed bundle
 /// as it goes through iterations. Contains similar data to the
 /// `Vec<UserOpsPerAggregator>` that will eventually be passed to the entry
@@ -2226,7 +2250,14 @@ impl<UO: UserOperation> ProposalContext<UO> {
                 error!(
                     "Failed to compute aggregator signature, rejecting aggregator {aggregator:?}: {error}"
                 );
-                self.reject_aggregator(aggregator);
+                let rejection = OpRejection::new(
+                    OpRejectionKind::FailedInBundle,
+                    format!(
+                        "{} failed to aggregate signatures: {error}",
+                        Entity::aggregator(aggregator).describe()
+                    ),
+                );
+                self.reject_aggregator(aggregator, &rejection);
             }
         }
     }
@@ -2329,12 +2360,20 @@ impl<UO: UserOperation> ProposalContext<UO> {
 
     /// Returns the addresses of any aggregators whose signature may need to be recomputed.
     #[must_use = "rejected entity but did not update aggregator signatures"]
-    fn reject_entity(&mut self, entity: Entity, is_staked: bool) -> Vec<Address> {
+    ///
+    /// Every op rejected with the entity gets `rejection` as its reason, unless it already
+    /// has one (the op whose failure triggered the rejection keeps its own).
+    fn reject_entity(
+        &mut self,
+        entity: Entity,
+        is_staked: bool,
+        rejection: OpRejection,
+    ) -> Vec<Address> {
         let ret = match entity.kind {
-            EntityType::Paymaster => self.reject_paymaster(entity.address),
-            EntityType::Factory => self.reject_factory(entity.address),
-            EntityType::Account => self.reject_sender(entity.address),
-            EntityType::Aggregator => self.reject_aggregator(entity.address),
+            EntityType::Paymaster => self.reject_paymaster(entity.address, &rejection),
+            EntityType::Factory => self.reject_factory(entity.address, &rejection),
+            EntityType::Account => self.reject_sender(entity.address, &rejection),
+            EntityType::Aggregator => self.reject_aggregator(entity.address, &rejection),
         };
         self.entity_updates.insert(
             entity.address,
@@ -2351,23 +2390,23 @@ impl<UO: UserOperation> ProposalContext<UO> {
         ret
     }
 
-    fn reject_paymaster(&mut self, address: Address) -> Vec<Address> {
-        self.filter_reject(false, |op| op.paymaster() == Some(address))
+    fn reject_paymaster(&mut self, address: Address, rejection: &OpRejection) -> Vec<Address> {
+        self.filter_reject(false, rejection, |op| op.paymaster() == Some(address))
     }
 
     // In accordance with [EREP-015]/[EREP-020]/[EREP-030], responsibility for failures lies with the factory or account.
     // Paymasters should not be held accountable, so the paymaster's `opsSeen` count should be decremented accordingly.
     // Paymaster amendment is required for all other entities rejections.
-    fn reject_factory(&mut self, address: Address) -> Vec<Address> {
-        self.filter_reject(true, |op| op.factory() == Some(address))
+    fn reject_factory(&mut self, address: Address, rejection: &OpRejection) -> Vec<Address> {
+        self.filter_reject(true, rejection, |op| op.factory() == Some(address))
     }
 
-    fn reject_sender(&mut self, address: Address) -> Vec<Address> {
-        self.filter_reject(true, |op| op.sender() == address)
+    fn reject_sender(&mut self, address: Address, rejection: &OpRejection) -> Vec<Address> {
+        self.filter_reject(true, rejection, |op| op.sender() == address)
     }
 
-    fn reject_aggregator(&mut self, address: Address) -> Vec<Address> {
-        self.filter_reject(true, |op| op.aggregator() == Some(address))
+    fn reject_aggregator(&mut self, address: Address, rejection: &OpRejection) -> Vec<Address> {
+        self.filter_reject(true, rejection, |op| op.aggregator() == Some(address))
     }
 
     /// Reject all ops that match the filter, and return the addresses of any aggregators
@@ -2375,6 +2414,7 @@ impl<UO: UserOperation> ProposalContext<UO> {
     fn filter_reject(
         &mut self,
         paymaster_amendment: bool,
+        rejection: &OpRejection,
         filter: impl Fn(&UO) -> bool,
     ) -> Vec<Address> {
         let mut changed_aggregators: Vec<Address> = vec![];
@@ -2392,6 +2432,9 @@ impl<UO: UserOperation> ProposalContext<UO> {
                     if !filter(&op.op) {
                         new_group.ops_with_simulations.push(op);
                     } else {
+                        self.rejections
+                            .entry(op.op.hash())
+                            .or_insert_with(|| rejection.clone());
                         self.reject_op(op, paymaster_amendment);
                     }
                 }
@@ -4173,6 +4216,36 @@ mod tests {
                 OpRejectionKind::FailedInBundle,
                 "AA30: reject paymaster"
             ))
+        );
+        // Ops rejected because they share the rejected entity get the entity as the reason;
+        // the op whose failure triggered it keeps its own
+        assert_eq!(
+            bundle.rejections.get(&op2.hash()),
+            Some(&entity_rejection(
+                Entity::paymaster(address(1)),
+                "AA30: reject paymaster"
+            ))
+        );
+        assert_eq!(
+            bundle.rejections.get(&op4.hash()),
+            Some(&OpRejection::new(
+                OpRejectionKind::FailedInBundle,
+                "AA13: reject factory"
+            ))
+        );
+        assert_eq!(
+            bundle.rejections.get(&op5.hash()),
+            Some(&entity_rejection(
+                Entity::factory(address(3)),
+                "AA13: reject factory"
+            ))
+        );
+        assert!(
+            bundle.rejections[&op2.hash()]
+                .message
+                .starts_with(&format!("paymaster {}", address(1))),
+            "{}",
+            bundle.rejections[&op2.hash()].message
         );
         assert_eq!(bundle.rejected_ops, vec![op1, op2, op4, op5]);
         assert_eq!(

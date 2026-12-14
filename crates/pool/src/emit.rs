@@ -222,12 +222,15 @@ impl OpRemovalReason {
             ),
             OpRemovalReason::EntityRemoved { entity } => (
                 DropReasonCode::EntityThrottled,
-                Some(format!("all operations using {entity} were removed")),
+                Some(format!(
+                    "all operations using {} were removed",
+                    entity.describe()
+                )),
                 None,
             ),
             OpRemovalReason::EntityThrottled { entity } => (
                 DropReasonCode::EntityThrottled,
-                Some(format!("{entity} was throttled")),
+                Some(format!("{} was throttled", entity.describe())),
                 None,
             ),
             OpRemovalReason::Expired { valid_until } => (

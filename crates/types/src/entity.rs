@@ -85,6 +85,11 @@ pub struct Entity {
 }
 
 impl Entity {
+    /// Human-readable description, e.g. `paymaster 0xAbC...`
+    pub fn describe(&self) -> String {
+        format!("{} {}", self.kind.to_str(), self.address)
+    }
+
     /// Create a new entity of the given type and address
     pub fn new(kind: EntityType, address: Address) -> Self {
         Self { kind, address }
