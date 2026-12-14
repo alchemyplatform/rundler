@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::fmt::Display;
+use std::{fmt::Display, time::Duration};
 
 use alloy_primitives::{Address, B256};
 use rundler_types::{
@@ -49,6 +49,11 @@ pub enum OpPoolEvent {
         op_hash: B256,
         /// Removal reason
         reason: OpRemovalReason,
+    },
+    /// An operation was put back in the pool because the block that mined it was reorged out
+    RestoredOp {
+        /// Operation hash
+        op_hash: B256,
     },
     /// An operation was marked as a poison-UO suspect
     MarkedSuspect {
@@ -163,6 +168,11 @@ pub enum OpRemovalReason {
         /// Op was valid until this timestamp
         valid_until: Timestamp,
     },
+    /// Op was removed because it stayed in the pool longer than the configured maximum
+    ExceededMaxTimeInPool {
+        /// The configured maximum
+        max_time_in_pool: Duration,
+    },
     PoolSizeExceeded,
     /// Op was replaced by another operation with higher fees
     Replaced {
@@ -238,6 +248,14 @@ impl OpRemovalReason {
                 Some(format!(
                     "expired at unix time {}",
                     valid_until.seconds_since_epoch()
+                )),
+                None,
+            ),
+            OpRemovalReason::ExceededMaxTimeInPool { max_time_in_pool } => (
+                DropReasonCode::Expired,
+                Some(format!(
+                    "stayed in the mempool longer than its maximum of {} seconds",
+                    max_time_in_pool.as_secs()
                 )),
                 None,
             ),
@@ -349,6 +367,13 @@ impl Display for OpPoolEvent {
                     }
                     _ => write!(f, "    Reason: {:?}", reason),
                 }
+            }
+            OpPoolEvent::RestoredOp { op_hash } => {
+                write!(
+                    f,
+                    "Restored op to pool after reorg.    Op hash: {:?}",
+                    op_hash
+                )
             }
             OpPoolEvent::MarkedSuspect { op_hash, trigger } => {
                 write!(

@@ -2264,10 +2264,12 @@ impl<UO: UserOperation> ProposalContext<UO> {
                 error!(
                     "Failed to compute aggregator signature, rejecting aggregator {aggregator:?}: {error}"
                 );
+                // The error can carry provider diagnostics, so it stays in the log above
+                // and out of the public reason
                 let rejection = OpRejection::new(
                     OpRejectionKind::FailedInBundle,
                     format!(
-                        "{} failed to aggregate signatures: {error}",
+                        "{} failed to aggregate signatures",
                         Entity::aggregator(aggregator).describe()
                     ),
                 );

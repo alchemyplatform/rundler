@@ -124,18 +124,22 @@ where
         });
     }
 
-    fn remove_operations_with_reason(&self, hashes: &[B256], reason: OpRemovalReason) {
+    /// Removes the operations under a single state lock, each with its own reason
+    fn remove_operations_with_reasons(
+        &self,
+        to_remove: impl IntoIterator<Item = (B256, OpRemovalReason)>,
+    ) {
         let mut count: u64 = 0;
         {
             let mut state = self.state.write();
-            for hash in hashes {
-                if let Some(op) = state.pool.remove_operation_by_hash(*hash) {
+            for (hash, reason) in to_remove {
+                if let Some(op) = state.pool.remove_operation_by_hash(hash) {
                     self.paymaster.remove_operation(&op.uo.id());
                     count += 1;
                     // Emitted under the state lock, see add_operation
                     self.emit(OpPoolEvent::RemovedOp {
-                        op_hash: *hash,
-                        reason: reason.clone(),
+                        op_hash: hash,
+                        reason,
                     });
                 }
             }
@@ -916,19 +920,15 @@ where
     }
 
     fn remove_operations(&self, ops: &[OpToRemove]) {
-        let mut requested = vec![];
-        for op in ops {
-            match &op.rejection {
-                Some(rejection) => self.remove_operations_with_reason(
-                    &[op.hash],
-                    OpRemovalReason::Rejected {
-                        rejection: rejection.clone(),
-                    },
-                ),
-                None => requested.push(op.hash),
-            }
-        }
-        self.remove_operations_with_reason(&requested, OpRemovalReason::Requested);
+        self.remove_operations_with_reasons(ops.iter().map(|op| {
+            let reason = match &op.rejection {
+                Some(rejection) => OpRemovalReason::Rejected {
+                    rejection: rejection.clone(),
+                },
+                None => OpRemovalReason::Requested,
+            };
+            (op.hash, reason)
+        }));
     }
 
     fn get_op_by_id(&self, id: &UserOperationId) -> Option<Arc<PoolOperation>> {
@@ -1041,9 +1041,7 @@ where
                 .apply_bundle_outcome(ops, outcome, provider_event_active, Instant::now())
         };
 
-        for (hash, reason) in to_remove {
-            self.remove_operations_with_reason(&[hash], reason);
-        }
+        self.remove_operations_with_reasons(to_remove);
     }
 
     fn all_operations(&self, max: usize) -> Vec<Arc<PoolOperation>> {

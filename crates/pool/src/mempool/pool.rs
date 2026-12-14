@@ -557,16 +557,14 @@ where
                 });
                 expired.push(*hash);
                 continue;
-            } else if self
+            } else if let Some(max_time_in_pool) = self
                 .config
                 .max_time_in_pool
-                .is_some_and(|m| op.elapsed_time_in_pool() > m)
+                .filter(|m| op.elapsed_time_in_pool() > *m)
             {
                 events.push(PoolEvent::RemovedOp {
                     op_hash: *hash,
-                    reason: OpRemovalReason::Expired {
-                        valid_until: block_timestamp,
-                    },
+                    reason: OpRemovalReason::ExceededMaxTimeInPool { max_time_in_pool },
                 });
                 expired.push(*hash);
                 continue;
@@ -828,8 +826,9 @@ where
         self.mined_hashes_with_block_numbers
             .remove(&(block_number, hash));
 
-        if let Err(error) = self.add_operation_internal(op.clone()) {
-            info!("Could not put back unmined operation: {error}");
+        match self.add_operation_internal(op.clone()) {
+            Ok(op_hash) => self.emit(PoolEvent::RestoredOp { op_hash }),
+            Err(error) => info!("Could not put back unmined operation: {error}"),
         };
         Some(op.po.clone())
     }
@@ -1649,6 +1648,18 @@ mod tests {
         assert!(pool.by_hash.is_empty());
         assert!(pool.by_id.is_empty());
         assert!(pool.best.is_empty());
+
+        // A reorg puts it back, and says so, so a drop record for the hash is cleared
+        let mut events = pool.event_sender.subscribe();
+        assert!(pool.unmine_operation(&mined_op).is_some());
+        assert!(pool.get_operation_by_hash(hash).is_some());
+        let restored: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e.event {
+                PoolEvent::RestoredOp { op_hash } => Some(op_hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored, vec![hash]);
     }
 
     #[test]
@@ -2516,6 +2527,7 @@ mod tests {
         assert!(pool.get_operation_by_hash(hash).is_some());
 
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut events = pool.event_sender.subscribe();
         pool.do_maintenance(
             0,
             0.into(),
@@ -2524,6 +2536,22 @@ mod tests {
             0,
         );
         assert!(pool.get_operation_by_hash(hash).is_none());
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let PoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![(
+                hash,
+                OpRemovalReason::ExceededMaxTimeInPool {
+                    max_time_in_pool: Duration::from_secs(1)
+                }
+            )]
+        );
     }
 
     #[test]

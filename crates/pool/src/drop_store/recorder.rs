@@ -62,7 +62,8 @@ enum WriteCmd {
 }
 
 /// Records every non-mined `RemovedOp` pool event in a drop store, and deletes
-/// the record when the same hash is added to the pool again.
+/// the record when the same hash is added to the pool again (`ReceivedOp`) or put
+/// back by a reorg (`RestoredOp`).
 ///
 /// Store writes happen on a separate writer behind a bounded queue, so a slow
 /// store never backs up the pool's event channel.
@@ -144,7 +145,9 @@ impl DropRecorder {
                     },
                 ))
             }
-            OpPoolEvent::ReceivedOp { op_hash, .. } => Some(WriteCmd::Delete(op_hash)),
+            OpPoolEvent::ReceivedOp { op_hash, .. } | OpPoolEvent::RestoredOp { op_hash } => {
+                Some(WriteCmd::Delete(op_hash))
+            }
             _ => None,
         }
     }
@@ -342,6 +345,16 @@ mod tests {
             .send(removed(re_added, OpRemovalReason::Cancelled))
             .unwrap();
         events_tx.send(received(re_added)).unwrap();
+        let restored = B256::repeat_byte(4);
+        events_tx
+            .send(removed(restored, OpRemovalReason::Requested))
+            .unwrap();
+        events_tx
+            .send(WithEntryPoint {
+                entry_point: EP,
+                event: OpPoolEvent::RestoredOp { op_hash: restored },
+            })
+            .unwrap();
         events_tx
             .send(removed(
                 mined,
@@ -359,6 +372,7 @@ mod tests {
         assert_eq!(record.code, DropReasonCode::PoolFull);
         assert!(record.dropped_at > 0, "stamped when written");
         assert_eq!(store.get(re_added).await.unwrap(), None);
+        assert_eq!(store.get(restored).await.unwrap(), None);
         assert_eq!(store.get(mined).await.unwrap(), None);
     }
 
