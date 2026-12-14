@@ -601,12 +601,26 @@ where
                 warn!(
                     "removing all ops from pool for reverted bundle for aggregator {aggregator:?}"
                 );
-                Ok(RevertOutcome::remove(
-                    ops.iter()
+                let rejection = OpRejection::new(
+                    OpRejectionKind::FailedInBundle,
+                    format!(
+                        "{} failed signature validation when the bundle was executed onchain",
+                        Entity::aggregator(aggregator).describe()
+                    ),
+                );
+                Ok(RevertOutcome {
+                    to_remove: ops
+                        .iter()
                         .find(|op| op.aggregator == aggregator)
-                        .map(|ops| ops.user_ops.iter().map(|op| op.hash()).collect())
+                        .map(|ops| {
+                            ops.user_ops
+                                .iter()
+                                .map(|op| OpToRemove::rejected(op.hash(), rejection.clone()))
+                                .collect()
+                        })
                         .unwrap_or_default(),
-                ))
+                    ..RevertOutcome::default()
+                })
             }
             // `Underpriced` is a pre-execution rejection from an `eth_call` and is
             // never produced by decoding an onchain revert, but it is unattributable

@@ -50,7 +50,8 @@ impl OpRejection {
             while !message.is_char_boundary(end) {
                 end -= 1;
             }
-            message.truncate(end);
+            // A new string rather than `truncate`, which would keep the full allocation
+            message = message[..end].to_string();
         }
         Self { kind, message }
     }
@@ -147,6 +148,7 @@ mod tests {
         let long = "é".repeat(MAX_REJECTION_MESSAGE_LEN);
         let rejection = OpRejection::new(OpRejectionKind::FailedInBundle, long);
         assert!(rejection.message.len() <= MAX_REJECTION_MESSAGE_LEN);
+        assert!(rejection.message.capacity() <= MAX_REJECTION_MESSAGE_LEN);
         assert!(rejection.message.chars().all(|c| c == 'é'));
     }
 

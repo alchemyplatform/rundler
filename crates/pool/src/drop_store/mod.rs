@@ -66,8 +66,8 @@ pub fn new_drop_store(
     ttl: Duration,
 ) -> anyhow::Result<Arc<dyn DropStore>> {
     anyhow::ensure!(
-        !ttl.is_zero() && ttl <= MAX_DROP_STORE_TTL,
-        "drop store TTL must be between 1 second and {} seconds, got {ttl:?}",
+        ttl.as_secs() >= 1 && ttl.subsec_nanos() == 0 && ttl <= MAX_DROP_STORE_TTL,
+        "drop store TTL must be a whole number of seconds between 1 and {}, got {ttl:?}",
         MAX_DROP_STORE_TTL.as_secs()
     );
     if redis_uri.is_empty() {
@@ -193,6 +193,8 @@ mod tests {
     #[test]
     fn ttl_is_validated() {
         assert!(new_drop_store("", 1, Duration::ZERO).is_err());
+        assert!(new_drop_store("", 1, Duration::from_millis(500)).is_err());
+        assert!(new_drop_store("", 1, Duration::from_millis(1500)).is_err());
         assert!(new_drop_store("", 1, Duration::from_secs(u64::MAX)).is_err());
         assert!(new_drop_store("", 1, MAX_DROP_STORE_TTL).is_ok());
     }
