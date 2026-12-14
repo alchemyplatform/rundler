@@ -32,6 +32,19 @@ pub enum OpRejectionKind {
     StaleEip7702Auth,
 }
 
+impl OpRejectionKind {
+    /// Kind for an operation that failed in a bundle with the given entry point revert
+    /// message. `AA22` (account) and `AA32` (paymaster) mean the operation was expired or
+    /// not yet valid, which is a time range failure rather than a revert.
+    pub fn for_entry_point_revert(message: &str) -> Self {
+        if message.starts_with("AA22") || message.starts_with("AA32") {
+            OpRejectionKind::InvalidTimeRange
+        } else {
+            OpRejectionKind::FailedInBundle
+        }
+    }
+}
+
 /// Why a bundle builder rejected an operation
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpRejection {
@@ -142,6 +155,22 @@ pub struct DroppedOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_range_reverts_are_invalid_time_range() {
+        assert_eq!(
+            OpRejectionKind::for_entry_point_revert("AA22 expired or not due"),
+            OpRejectionKind::InvalidTimeRange
+        );
+        assert_eq!(
+            OpRejectionKind::for_entry_point_revert("AA32 paymaster expired or not due"),
+            OpRejectionKind::InvalidTimeRange
+        );
+        assert_eq!(
+            OpRejectionKind::for_entry_point_revert("AA21 didn't pay prefund"),
+            OpRejectionKind::FailedInBundle
+        );
+    }
 
     #[test]
     fn rejection_message_truncated_on_char_boundary() {

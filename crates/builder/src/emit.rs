@@ -252,9 +252,10 @@ impl OpRejectionReason {
                 };
                 OpRejection::new(kind, simulation_error_message(error))
             }
-            OpRejectionReason::FailedInBundle { message } => {
-                OpRejection::new(OpRejectionKind::FailedInBundle, message.as_str())
-            }
+            OpRejectionReason::FailedInBundle { message } => OpRejection::new(
+                OpRejectionKind::for_entry_point_revert(message),
+                message.as_str(),
+            ),
             OpRejectionReason::ConditionNotMet(reason) => OpRejection::new(
                 OpRejectionKind::ConditionNotMet,
                 format!(
@@ -445,6 +446,16 @@ mod tests {
             };
             assert_eq!(reason.to_op_rejection().kind, expected_kind);
         }
+    }
+
+    #[test]
+    fn time_range_revert_in_bundle_is_invalid_time_range() {
+        let rejection = OpRejectionReason::FailedInBundle {
+            message: Arc::new("AA22 expired or not due".to_string()),
+        }
+        .to_op_rejection();
+        assert_eq!(rejection.kind, OpRejectionKind::InvalidTimeRange);
+        assert_eq!(rejection.message, "AA22 expired or not due");
     }
 
     #[test]

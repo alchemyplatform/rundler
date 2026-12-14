@@ -584,7 +584,7 @@ where
             Some(HandleOpsOut::FailedOp(index, message)) => {
                 warn!("removing op from pool for reverted bundle op index {index:?}");
                 let rejection = OpRejection::new(
-                    OpRejectionKind::FailedInBundle,
+                    OpRejectionKind::for_entry_point_revert(&message),
                     format!("bundle reverted onchain: {message}"),
                 );
                 Ok(RevertOutcome {
