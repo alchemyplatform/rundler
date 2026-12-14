@@ -1105,7 +1105,9 @@ where
                 continue;
             }
 
-            // Reject an op the paymaster's deposit doesn't cover, as pool admission does
+            // Reject an op the paymaster's deposit doesn't cover, as pool admission does. A
+            // top-up in the op's own validation never shows in this opening balance, so
+            // skipping the op instead could leave it queued indefinitely.
             if let Some(paymaster) = op.paymaster()
                 && let Some(&deposit) = starting_balances_by_paymaster.get(&paymaster)
                 && deposit < op.max_gas_cost()
@@ -3085,6 +3087,7 @@ mod tests {
                 ForkActivation::Never,
                 block_timestamp.seconds_since_epoch(),
                 None,
+                vec![],
             )
             .await
             .expect("should make a bundle");
@@ -3324,6 +3327,7 @@ mod tests {
             ForkActivation::Never,
             0,
             Some(simulation),
+            vec![],
         )
         .await
     }
@@ -3395,6 +3399,7 @@ mod tests {
             0,
             // rejected before a bundle is simulated
             None,
+            vec![],
         )
         .await
         .unwrap();
@@ -4246,6 +4251,86 @@ mod tests {
             );
             assert!(bundle.entity_updates.is_empty(), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_v0_6_aa33_rejects_one_op_per_bundle_check() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster(address(1), paymaster);
+        let op2 = op_with_sender_paymaster(address(2), paymaster);
+        let op3 = op_with_sender_paymaster(address(3), paymaster);
+        let op4 = op_with_sender(address(4));
+        let deposit = parse_units("1", "ether").unwrap().into();
+        let (hash1, hash2, hash3, hash4) = (op1.hash(), op2.hash(), op3.hash(), op4.hash());
+
+        let bundle = mock_make_bundle_at(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op3.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op4.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            // op1 passed validation in the bundle, so each check fails at the next op of the
+            // same paymaster
+            vec![
+                HandleOpsOut::FailedOp(1, "AA33 reverted: paused".to_string()),
+                HandleOpsOut::FailedOp(1, "AA33 reverted (or OOG)".to_string()),
+                HandleOpsOut::Success,
+            ],
+            vec![deposit; 3],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+            vec![],
+            EntryPointVersion::V0_6,
+            ForkActivation::Never,
+            0,
+            None,
+            vec![
+                vec![hash1, hash2, hash3, hash4],
+                vec![hash1, hash3, hash4],
+                vec![hash1, hash4],
+            ],
+        )
+        .await
+        .expect("should make a bundle");
+
+        assert_eq!(bundle.rejected_ops, vec![op2, op3]);
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1, op4],
+                ..Default::default()
+            }]
+        );
+        assert!(bundle.entity_updates.is_empty());
     }
 
     #[tokio::test]
@@ -5569,6 +5654,7 @@ mod tests {
                     activation,
                     block_timestamp,
                     None,
+                    vec![],
                 )
                 .await
                 .unwrap()
@@ -5653,6 +5739,7 @@ mod tests {
                 activation,
                 ACTIVATION - 1,
                 None,
+                vec![],
             )
             .await
         };
@@ -6049,6 +6136,7 @@ mod tests {
                 ForkActivation::Genesis,
                 0,
                 None,
+                vec![],
             )
             .await
             .unwrap()
@@ -7925,6 +8013,7 @@ mod tests {
             ForkActivation::Never,
             0,
             None,
+            vec![],
         )
         .await
     }
@@ -7949,6 +8038,9 @@ mod tests {
         glamsterdam_activation: ForkActivation,
         block_timestamp: u64,
         reservoir_simulation: Option<ReservoirSimulation>,
+        // The hashes of the ops each bundle check should send, if given. Each result in
+        // `mock_handle_ops_call_results` is then used exactly once.
+        expected_handle_ops_bundles: Vec<Vec<B256>>,
     ) -> BundleProposerResult<Bundle<UserOperation>> {
         let mut chain_spec = ChainSpec {
             da_pre_verification_gas: da_gas_tracking_enabled,
@@ -8017,12 +8109,37 @@ mod tests {
         entry_point
             .expect_address()
             .return_const(chain_spec.entry_point_address_v0_6);
-        for call_res in mock_handle_ops_call_results {
-            entry_point
-                .expect_call_handle_ops()
-                .times(..=1)
-                .withf(move |_, &b, _, _, &p, _| b == sender_eoa && p == proxy_address)
-                .return_once(|_, _, _, _, _, _| Ok(call_res));
+        if expected_handle_ops_bundles.is_empty() {
+            for call_res in mock_handle_ops_call_results {
+                entry_point
+                    .expect_call_handle_ops()
+                    .times(..=1)
+                    .withf(move |_, &b, _, _, &p, _| b == sender_eoa && p == proxy_address)
+                    .return_once(|_, _, _, _, _, _| Ok(call_res));
+            }
+        } else {
+            assert_eq!(
+                expected_handle_ops_bundles.len(),
+                mock_handle_ops_call_results.len()
+            );
+            for (call_res, expected) in mock_handle_ops_call_results
+                .into_iter()
+                .zip(expected_handle_ops_bundles)
+            {
+                entry_point
+                    .expect_call_handle_ops()
+                    .times(1)
+                    .withf(move |ops, &b, _, _, &p, _| {
+                        b == sender_eoa
+                            && p == proxy_address
+                            && ops
+                                .iter()
+                                .flat_map(|group| &group.user_ops)
+                                .map(|op| op.hash())
+                                .eq(expected.iter().copied())
+                    })
+                    .return_once(|_, _, _, _, _, _| Ok(call_res));
+            }
         }
         for deposit in mock_paymaster_deposits {
             entry_point
