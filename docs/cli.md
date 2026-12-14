@@ -368,9 +368,74 @@ The mapping file is a JSON array with one entry per signer key:
 - Addresses and KMS key ids must be unique, and for each entry point the three groups must have the same number of keys.
 - Rundler locks one funding key, and for each entry point registers the first `N` keys of that entry point and group in file order, where `N` comes from `--signer.counts`. It refuses to start if a key's KMS address differs from the address in the file.
 - Only append new entries to the file. Reordering or changing existing entries moves keys between entry points or groups.
-- The `admin list-signers`, `fund-signers` and `defund-signers` commands don't support the mapping layout yet and refuse to run with `--signer.layout mapping`.
+- `admin list-signers`, `admin defund-signers` and `admin fund-signers` support the mapping layout, see below.
 
 When funding is enabled, Rundler will run a background process that will fund keys whose balance has fallen below `fund_below` with a transaction from the funding key that increases their balance to `fund_to`.
+
+#### Listing mapped signers
+
+`rundler admin list-signers` with `--signer.layout mapping` reads the same signer settings as a node (`--signer.mapping_path`, `--signer.counts`, the three funding keys in `--signer.aws_kms_key_ids`, `--enabled_entry_points` and, optionally, `--signer.fund_below` and `--signer.fund_to`). It checks the mapping against them like a node does at startup, then prints:
+
+- **Funding keys:** for each group, the funding key's address (from its KMS public key), its balance and its fill: what a node holding that group would send at startup to top up its selected keys, by the funding rule above. Gas is not included. A key whose balance is below its fill is marked `SHORT`.
+- **Summary:** for each entry point and group, the number of keys, how many are selected (the first `N` from `--signer.counts`), how many were never used (nonce 0), how many selected keys are below `fund_below`, the total balance and the fill.
+- **Signers** (with `--keys` or any filter): one row per key with its position, whether it is selected, address, KMS key id, nonce, balance and top-up.
+
+Filters: `--entry-point v0.6,v0.7`, `--group a,b` and `--selected-only`. `--count` is not used; `--signer.counts` sets the counts. Fill and top-up amounts are left out unless both `fund_below` and `fund_to` are set.
+
+The command is read-only: it signs nothing, takes no lock and doesn't need Redis. It reads signer addresses from the mapping file and calls KMS only for the funding keys' public keys. It does not show which group a running node holds.
+
+With `--log.json` (`LOG_JSON=true`) the output is one JSON object per line. Every object has a `record` field (`config`, `fundingKey`, `summary` or `signer`), so `jq 'select(.record)'` separates it from JSON log lines. Amounts are strings in ether, with a `…Wei` twin in wei.
+
+```sh
+$ ./rundler admin list-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_below 0.05 --signer.fund_to 0.1 --group b --selected-only
+```
+
+#### Defunding mapped signers
+
+`rundler admin defund-signers` with `--signer.layout mapping` moves the balance above `--signer.fund_to` out of the keys you select, leaving at least `fund_to` in each key after the transfer's fee. With `--drain` it empties keys no node registers instead. It reads the same mapping settings as `list-signers` and checks them the same way.
+
+- **Selection:** `--keys` (addresses or KMS key ids, comma separated), `--entry-point`, `--group` and `--unused` (keys at a position at or above `--signer.counts` for their entry point, which no node registers). A key is defunded if it matches every selector given. At least one selector is required, and a `--keys` entry that isn't in the mapping fails the run. `--count` is not used.
+- **Amount:** by default `balance - fund_to - fee`, so each key keeps at least `fund_to` after paying for the transfer. With `--drain`, `balance - fee`. The fee is the most the transfer can cost: the gas limit (50,000, or the chain's intrinsic gas plus 10,000 where that is higher) at the max fee per gas, plus on Arbitrum the DA gas and on OP-stack chains twice the estimated L1 data fee. The plan shows one fee estimate. Each transaction re-reads the key's balance at send time and recomputes the amount, so a key a node spent from since the plan moves less; if nothing is left to move, that key counts as failed. What the fee estimate doesn't use stays in the key. `--drain` refuses a selection with keys a node registers, since the node would send with them and its funder would refill them, and it doesn't need `fund_to`.
+- **Destination:** `--to <address>`, or by default each key's own group funding key (the 1st, 2nd or 3rd key in `--signer.aws_kms_key_ids`), whose address is read from its KMS public key.
+- **Dry run by default:** it prints the plan (per key: whether it is selected, i.e. a node holding its group registers it, balance, amount and destination; a total per destination). `--broadcast` sends one transfer per key with something to defund, each signed by that key's KMS key, then prints the new balances, read at the block each transfer was mined in ("latest" if it failed or the node doesn't have that block). A transfer that is mined but reverted counts as failed, and any failure makes the command exit non-zero. Before signing, each KMS key must resolve to its own address in the mapping, or nothing is sent.
+- It takes no lock and doesn't need Redis. A selected key of the group a running node holds may be sending bundles at the same time. Just before signing, a key with a pending transaction (pending nonce above the latest nonce) is skipped and counts as failed. A node can still send right after that check; the defunding transaction then collides with the node's nonce and one of the two is rejected or replaced. Only the excess above `fund_to` moves, so the node's funder doesn't react.
+- Signing needs `kms:Sign` on the selected keys. The dry run only needs `kms:GetPublicKey` for the funding keys.
+- With `--log.json` the output is one JSON object per line, tagged with `record` (`defundConfig`, `defundPlan`, `defundTotal`, `defundTx`, `balanceAfter`). `defundConfig` has `drain` and either `fundTo` or `feeReserve`; a sent `defundTx` has the `amount` sent; `balanceAfter` has the `block` it was read at.
+
+To recover the balances of keys after lowering `--signer.counts`: deploy the lower counts, wait until no old node is running and their transactions are mined, then run with `--unused --drain` and the entry points concerned. `--unused` follows the counts given to the command, so run it with the counts the nodes now use.
+
+With the legacy layout, `--to` is required and the selection flags are rejected.
+
+```sh
+$ ./rundler admin defund-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_to 0.1 --entry-point v0.6 --group b
+
+# Empty the v0.7 keys above the count of 4
+$ ./rundler admin defund-signers --signer.layout mapping ... --entry-point v0.7 --unused --drain
+```
+
+#### Funding mapped signers
+
+`rundler admin fund-signers` with `--signer.layout mapping` tops up the keys a node holding the given funding groups registers, each group from its own funding key. Use it to fill a group before a rollout lands on it, so the new node doesn't have to fill every key within its startup wait. It reads the same mapping settings as `list-signers` and checks them the same way.
+
+- **Selection:** `--group` is required (e.g. `b` or `b,c`). Only keys at a position below `--signer.counts` for their entry point are funded, the keys a node on that group registers. `--entry-point` narrows the selection. `--count` is not used.
+- **Amount:** the funder's rule. A key below `--signer.fund_below` (and `fund_to`) is topped up to `--signer.fund_to`; other keys are left as they are.
+- **Funding key:** group a, b or c is funded from the 1st, 2nd or 3rd key in `--signer.aws_kms_key_ids`. The plan shows its balance, the total to fund and any shortfall. `--broadcast` refuses a group whose funding key has less than the total (gas not included) and sends nothing for it.
+- **Dry run by default.** `--broadcast` funds each group with the same funder a node runs (one Multicall3 transaction per batch) and waits up to 5 minutes until every key is at or above `fund_below` on chain, then prints the new balances read at "latest". Before funding, each KMS key must resolve to its own address in the mapping, or nothing is sent. The funding transaction hash is in the funder's log line (`rundler_signer::funding` at `info`). If funding a group fails (a balance read error, or keys still below `fund_below` after 5 minutes), the command stops there and exits non-zero, which also stops that group's funder. The groups after it are not funded; each is listed as skipped with the transfers it would have sent. A transaction the failed group's funder already sent may still land, so check its balances with `list-signers`. A group refused for a funding key shortfall doesn't stop the run.
+- It takes no lock and doesn't need Redis. A node holding the group funds the same keys itself; if both send from the funding key at the same time, one transaction is rejected on the nonce, and running the command again fixes it.
+- Signing needs `kms:Sign` on the funding keys. The dry run only needs `kms:GetPublicKey`.
+- With `--log.json` the output is one JSON object per line, tagged with `record` (`fundConfig`, `fundingKey`, `fundPlan`, `fundResult`, `fundSkipped`, `balanceAfter`). A skipped group's `fundResult` has `status: "skipped"` and is followed by one `fundSkipped` record per transfer not sent.
+
+With the legacy layout, `--group` and `--entry-point` are rejected and the command is unchanged.
+
+```sh
+$ ./rundler admin fund-signers --signer.layout mapping --signer.mapping_path s3://bucket/signers.json \
+    --signer.counts v0.6=2,v0.7=4 --signer.aws_kms_key_ids <a>,<b>,<c> --enabled_entry_points v0.6,v0.7 \
+    --signer.fund_below 0.05 --signer.fund_to 0.1 --group b
+```
 
 ## Example Usage
 

@@ -151,7 +151,11 @@ pub async fn run() -> anyhow::Result<()> {
             .await?
         }
         Command::Admin(args) => {
-            admin::run(args, cs, providers, task_spawner).await?;
+            let ctx = admin::AdminContext {
+                enabled_entry_points: opt.common.enabled_entry_points.clone(),
+                json: opt.logs.json,
+            };
+            admin::run(args, ctx, cs, providers, task_spawner).await?;
             // admin CLI should not wait for ctrl-c
             return Ok(());
         }

@@ -11,10 +11,12 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
+use anyhow::bail;
 use clap::Args;
 use rundler_provider::{EvmProvider, Providers};
+use rundler_signer::mapping::FundingGroup;
 use rundler_task::TaskSpawnerExt;
-use rundler_types::chain::ChainSpec;
+use rundler_types::{EntryPointVersion, chain::ChainSpec};
 
 use crate::cli::signer::SignerArgs;
 
@@ -22,11 +24,47 @@ use crate::cli::signer::SignerArgs;
 pub(super) struct ListSignersArgs {
     /// The number of signers to list
     #[arg(short, long)]
-    count: Option<usize>,
+    pub(super) count: Option<usize>,
+
+    /// Mapping layout only: list only these entry points, e.g. `v0.6,v0.7`
+    #[arg(long = "entry-point", value_delimiter = ',')]
+    pub(super) entry_points: Vec<EntryPointVersion>,
+
+    /// Mapping layout only: list only these funding groups, e.g. `a,b`
+    #[arg(long = "group", value_delimiter = ',')]
+    pub(super) groups: Vec<FundingGroup>,
+
+    /// Mapping layout only: list only the keys a pod on their group registers
+    #[arg(long = "selected-only")]
+    pub(super) selected_only: bool,
+
+    /// Mapping layout only: list every key, not only the funding keys and the summary
+    #[arg(long = "keys")]
+    pub(super) keys: bool,
 
     /// Signer arguments
     #[command(flatten)]
     pub(super) signer_args: SignerArgs,
+}
+
+impl ListSignersArgs {
+    /// The flags that only apply to `--signer.layout mapping`.
+    pub(super) fn mapping_only_flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if !self.entry_points.is_empty() {
+            flags.push("--entry-point");
+        }
+        if !self.groups.is_empty() {
+            flags.push("--group");
+        }
+        if self.selected_only {
+            flags.push("--selected-only");
+        }
+        if self.keys {
+            flags.push("--keys");
+        }
+        flags
+    }
 }
 
 pub(super) async fn list_signers(
@@ -35,6 +73,14 @@ pub(super) async fn list_signers(
     providers: impl Providers + 'static,
     task_spawner: impl TaskSpawnerExt + 'static,
 ) -> anyhow::Result<()> {
+    let mapping_only = args.mapping_only_flags();
+    if !mapping_only.is_empty() {
+        bail!(
+            "{}: only supported with --signer.layout mapping",
+            mapping_only.join(", ")
+        );
+    }
+
     let signing_scheme = args.signer_args.signing_scheme(args.count)?;
 
     let signer_manager = rundler_signer::new_signer_manager(
