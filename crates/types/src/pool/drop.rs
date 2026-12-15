@@ -34,10 +34,14 @@ pub enum OpRejectionKind {
 
 impl OpRejectionKind {
     /// Kind for an operation that failed in a bundle with the given entry point revert
-    /// message. `AA22` (account) and `AA32` (paymaster) mean the operation was expired or
-    /// not yet valid, which is a time range failure rather than a revert.
+    /// message. `AA22`/`AA32` (account/paymaster expired or not due) and, on v0.9,
+    /// `AA27`/`AA37` (outside the valid block range) are validity window failures rather
+    /// than reverts.
     pub fn for_entry_point_revert(message: &str) -> Self {
-        if message.starts_with("AA22") || message.starts_with("AA32") {
+        if ["AA22", "AA27", "AA32", "AA37"]
+            .iter()
+            .any(|code| message.starts_with(code))
+        {
             OpRejectionKind::InvalidTimeRange
         } else {
             OpRejectionKind::FailedInBundle
@@ -164,6 +168,14 @@ mod tests {
         );
         assert_eq!(
             OpRejectionKind::for_entry_point_revert("AA32 paymaster expired or not due"),
+            OpRejectionKind::InvalidTimeRange
+        );
+        assert_eq!(
+            OpRejectionKind::for_entry_point_revert("AA27 outside valid block range"),
+            OpRejectionKind::InvalidTimeRange
+        );
+        assert_eq!(
+            OpRejectionKind::for_entry_point_revert("AA37 paymaster inval block range"),
             OpRejectionKind::InvalidTimeRange
         );
         assert_eq!(

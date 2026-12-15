@@ -400,7 +400,7 @@ The `dropReason` object contains:
 | `code`               | Meaning                                                                                                  |
 | -------------------- | -------------------------------------------------------------------------------------------------------- |
 | `replaced`           | Replaced by an operation with the same sender and nonce: a higher-fee replacement, or another operation with that nonce that was mined. `replacedBy` is that operation's hash. |
-| `expired`            | The operation was outside the time window in which it can be bundled: its valid time range ended, had too little time left, or has not started yet (`validAfter` in the future, so it can be resubmitted once valid); or it stayed in the mempool longer than the configured maximum. |
+| `expired`            | The operation was outside the time window in which it can be bundled: its valid time range (or, on EntryPoint v0.9, block range) ended, had too little time left, or has not started yet (e.g. `validAfter` in the future, so it can be resubmitted once valid); or it stayed in the mempool longer than the configured maximum. |
 | `rejected`           | The bundle builder rejected it, usually because it failed simulation. `message` has the revert reason.  |
 | `conditionNotMet`    | A storage slot condition the operation depends on was not met.                                           |
 | `staleAuthorization` | The operation's EIP-7702 authorization nonce went stale.                                                 |

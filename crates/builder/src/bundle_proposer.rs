@@ -2194,11 +2194,15 @@ impl<UO> OpWithSimulation<UO> {
 }
 
 /// Reason for ops rejected because an entity they use was rejected after another op failed
+///
+/// Keeps only the entry point's reason: on v0.7+ `FailedOpWithRevert` is formatted as
+/// `{reason}:{inner}`, and the inner revert data belongs to the other sender's operation.
 fn entity_rejection(entity: Entity, message: &str) -> OpRejection {
+    let reason = message.find(":0x").map_or(message, |end| &message[..end]);
     OpRejection::new(
         OpRejectionKind::FailedInBundle,
         format!(
-            "{} was rejected after an operation using it failed in bundle simulation: {message}",
+            "{} was rejected after an operation using it failed in bundle simulation: {reason}",
             entity.describe()
         ),
     )
@@ -3400,6 +3404,25 @@ mod tests {
 
     /// A v0.6 reservoir-mode op whose paymaster returns a postOp context when revalidated is
     /// rejected: v0.6 does not support one in reservoir mode.
+    #[test]
+    fn entity_rejection_drops_inner_revert_data() {
+        let paymaster = Entity::paymaster(address(1));
+        let rejection = entity_rejection(paymaster, "AA33 reverted:0xdeadbeef");
+        assert_eq!(
+            rejection.message,
+            format!(
+                "{} was rejected after an operation using it failed in bundle simulation: AA33 reverted",
+                paymaster.describe()
+            )
+        );
+        // a reason without inner revert data is kept whole
+        assert!(
+            entity_rejection(paymaster, "AA30: reject paymaster")
+                .message
+                .ends_with("AA30: reject paymaster")
+        );
+    }
+
     #[tokio::test]
     async fn test_reservoir_mode_post_op_rejected() {
         let op = reservoir_op();
