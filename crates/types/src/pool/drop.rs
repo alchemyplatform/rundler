@@ -26,11 +26,15 @@ pub enum OpRejectionKind {
     FailedInBundle,
     /// Operation's storage slot condition was not met
     ConditionNotMet,
-    /// Operation's valid time range has ended. Not used for an operation that is not
-    /// valid yet, or when it is unknown which side of the range failed.
+    /// Operation's onchain valid time range has ended: the entry point refuses it from
+    /// now on. Not used for an operation that is not valid yet, or when it is unknown
+    /// which side of the range failed.
     InvalidTimeRange,
     /// Operation's EIP-7702 authorization has a stale nonce
     StaleEip7702Auth,
+    /// Operation's bundler sponsorship has expired. Only the bundler enforces this, so
+    /// unlike `InvalidTimeRange` the operation can still be mined by a bundle already sent.
+    SponsorshipExpired,
 }
 
 /// Why a bundle builder rejected an operation

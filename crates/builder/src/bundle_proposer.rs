@@ -1008,6 +1008,7 @@ where
         let mut paymasters_to_reject = Vec::<EntityInfo>::new();
         let mut passed_target = false;
         let block_timestamp = Timestamp::new(block_timestamp);
+        context.block_timestamp = block_timestamp;
 
         for (po, simulation) in ops_with_simulations {
             // first process any possible rejections
@@ -1063,8 +1064,8 @@ where
                     self.emit_rejected_op(
                         &mut context,
                         op.hash(),
-                        OpRejectionReason::InvalidTimeRange {
-                            valid_range: valid_time_range,
+                        OpRejectionReason::SponsorshipExpired {
+                            valid_until: valid_time_range.valid_until,
                         },
                     );
                     context.rejected_ops.push((op.into(), po.op.entity_infos));
@@ -2105,7 +2106,14 @@ where
         hash: B256,
         reason: OpRejectionReason,
     ) {
-        context.rejections.insert(hash, reason.to_op_rejection());
+        let simulated_valid_until = context
+            .iter_ops_with_simulations()
+            .find(|op| op.op.hash() == hash)
+            .map(|op| op.simulation.valid_time_range.valid_until);
+        context.rejections.insert(
+            hash,
+            reason.to_op_rejection(context.block_timestamp, simulated_valid_until),
+        );
         self.emit(BuilderEvent::rejected_op(
             self.builder_tag.clone(),
             hash,
@@ -2223,6 +2231,9 @@ struct ProposalContext<UO> {
     // This is a BTreeMap so that the conversion to a Vec<EntityUpdate> is deterministic, mainly for tests
     entity_updates: BTreeMap<Address, EntityUpdate>,
     bundle_expected_storage: BundleExpectedStorage,
+    // Timestamp of the block the bundle is built on. `Timestamp::MIN` until known, so
+    // that nothing counts as expired.
+    block_timestamp: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -2250,6 +2261,7 @@ impl<UO: UserOperation> ProposalContext<UO> {
             suspect_ops: Vec::<(UO, EntityInfos)>::new(),
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         }
     }
 
@@ -4762,6 +4774,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         };
 
         // DA gas is not included in the gas limit
@@ -4819,6 +4832,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         };
         let gas_limit = context.get_bundle_gas_limit(&cs);
 
@@ -4859,6 +4873,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         }
     }
 
@@ -4993,6 +5008,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         };
 
         let gas_limit = context.get_bundle_gas_limit(&cs);
@@ -5197,6 +5213,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         };
 
         let mut groups_with_authorization = LinkedHashMap::new();
@@ -5222,6 +5239,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         };
 
         let gas_without_authorization = context_without_authorization.get_bundle_gas_limit(&cs);
@@ -5269,6 +5287,7 @@ mod tests {
             suspect_ops: vec![],
             entity_updates: BTreeMap::new(),
             bundle_expected_storage: BundleExpectedStorage::default(),
+            block_timestamp: Timestamp::MIN,
         }
     }
 

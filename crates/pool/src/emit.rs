@@ -168,6 +168,12 @@ pub enum OpRemovalReason {
         /// Op was valid until this timestamp
         valid_until: Timestamp,
     },
+    /// Op was removed because its bundler sponsorship expired. Unlike `Expired`, only
+    /// the bundler enforces this.
+    SponsorshipExpired {
+        /// Time until which the sponsorship was valid
+        valid_until: Timestamp,
+    },
     /// Op was removed because it stayed in the pool longer than the configured maximum
     ExceededMaxTimeInPool {
         /// The configured maximum
@@ -222,6 +228,7 @@ impl OpRemovalReason {
                     OpRejectionKind::InvalidTimeRange => DropReasonCode::Expired,
                     OpRejectionKind::ConditionNotMet => DropReasonCode::ConditionNotMet,
                     OpRejectionKind::StaleEip7702Auth => DropReasonCode::StaleAuthorization,
+                    OpRejectionKind::SponsorshipExpired => DropReasonCode::Other,
                 };
                 (code, Some(rejection.message.clone()), None)
             }
@@ -247,6 +254,14 @@ impl OpRemovalReason {
                 DropReasonCode::Expired,
                 Some(format!(
                     "expired at unix time {}",
+                    valid_until.seconds_since_epoch()
+                )),
+                None,
+            ),
+            OpRemovalReason::SponsorshipExpired { valid_until } => (
+                DropReasonCode::Other,
+                Some(format!(
+                    "bundler sponsorship expired at unix time {}",
                     valid_until.seconds_since_epoch()
                 )),
                 None,
@@ -430,6 +445,26 @@ mod tests {
     use rundler_types::pool::{OpRejection, OpRejectionKind};
 
     use super::*;
+
+    /// Only the bundler enforces a sponsorship's expiry, so it must not look like an
+    /// onchain expiry, which is final
+    #[test]
+    fn sponsorship_expiry_is_not_reported_as_expired() {
+        let valid_until = Timestamp::new(100);
+        let onchain = OpRemovalReason::Expired { valid_until }
+            .drop_reason()
+            .unwrap();
+        assert_eq!(onchain.code, DropReasonCode::Expired);
+
+        let sponsorship = OpRemovalReason::SponsorshipExpired { valid_until }
+            .drop_reason()
+            .unwrap();
+        assert_eq!(sponsorship.code, DropReasonCode::Other);
+        assert_eq!(
+            sponsorship.message.as_deref(),
+            Some("bundler sponsorship expired at unix time 100")
+        );
+    }
 
     #[test]
     fn rejected_reason_logged_on_one_line() {

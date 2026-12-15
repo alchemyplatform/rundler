@@ -577,7 +577,7 @@ where
             {
                 events.push(PoolEvent::RemovedOp {
                     op_hash: *hash,
-                    reason: OpRemovalReason::Expired {
+                    reason: OpRemovalReason::SponsorshipExpired {
                         valid_until: op
                             .po
                             .perms

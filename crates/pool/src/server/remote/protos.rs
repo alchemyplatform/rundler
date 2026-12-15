@@ -824,6 +824,7 @@ impl From<RundlerOpRejectionKind> for OpRejectionKind {
             RundlerOpRejectionKind::ConditionNotMet => OpRejectionKind::ConditionNotMet,
             RundlerOpRejectionKind::InvalidTimeRange => OpRejectionKind::InvalidTimeRange,
             RundlerOpRejectionKind::StaleEip7702Auth => OpRejectionKind::StaleEip7702Auth,
+            RundlerOpRejectionKind::SponsorshipExpired => OpRejectionKind::SponsorshipExpired,
         }
     }
 }
@@ -838,6 +839,7 @@ impl TryFrom<OpRejectionKind> for RundlerOpRejectionKind {
             OpRejectionKind::ConditionNotMet => Ok(RundlerOpRejectionKind::ConditionNotMet),
             OpRejectionKind::InvalidTimeRange => Ok(RundlerOpRejectionKind::InvalidTimeRange),
             OpRejectionKind::StaleEip7702Auth => Ok(RundlerOpRejectionKind::StaleEip7702Auth),
+            OpRejectionKind::SponsorshipExpired => Ok(RundlerOpRejectionKind::SponsorshipExpired),
             OpRejectionKind::Unspecified => Err(ConversionError::InvalidEnumValue(kind as i32)),
         }
     }
