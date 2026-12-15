@@ -400,7 +400,7 @@ The `dropReason` object contains:
 | `code`               | Meaning                                                                                                  |
 | -------------------- | -------------------------------------------------------------------------------------------------------- |
 | `replaced`           | Replaced by an operation with the same sender and nonce: a higher-fee replacement, or another operation with that nonce that was mined. `replacedBy` is that operation's hash. |
-| `expired`            | The operation was outside the time window in which it can be bundled: its valid time range (or, on EntryPoint v0.9, block range) ended, had too little time left, or has not started yet (e.g. `validAfter` in the future, so it can be resubmitted once valid); or it stayed in the mempool longer than the configured maximum. |
+| `expired`            | The operation's valid time range has ended, or it stayed in the mempool longer than the configured maximum. An operation that is not valid yet, or that the entry point refused with an ambiguous time or block range error (`AA22`, `AA32`, and on EntryPoint v0.9 `AA27`, `AA37`), is reported as `rejected` with the entry point message. |
 | `rejected`           | The bundle builder rejected it, usually because it failed simulation. `message` has the revert reason.  |
 | `conditionNotMet`    | A storage slot condition the operation depends on was not met.                                           |
 | `staleAuthorization` | The operation's EIP-7702 authorization nonce went stale.                                                 |
@@ -416,9 +416,23 @@ A drop is **not terminal**. It means this bundler removed the operation from its
 2. a reorg orphans the block that held such a bundle and the transaction is mined again, or
 3. the same operation was also sent to another bundler.
 
-The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. This only holds within the block range the mined lookup searches. If the block option parameter (or the default lookup range) excludes the block that mined the operation, the response can be "unknown" with a `dropReason`.
+The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown".
 
-Drop records are best effort. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. The store holds up to 100,000 records, evicts the oldest record when it reaches capacity and needs to add another, and loses all records on restart. A record can also be missing if the store was slow or unavailable. A missing `dropReason` does not mean the operation was not dropped.
+Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. A `dropReason` is missing, and the response is plain "unknown", when:
+
+- the bundler restarted, the record expired, or the store reached its limit of 100,000 records and evicted the oldest,
+- the store was slow or unavailable,
+- the operation was mined, or was added to the mempool again,
+- the builder rejected the operation at the moment it was mined, or
+- the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, because it can no longer tell which of them are out of date.
+
+A missing `dropReason` does not mean the operation was not dropped.
+
+Known limits of a returned `dropReason`:
+
+- It describes the moment of the drop. If the operation named in `replacedBy` was mined and a reorg later orphans that block, the record is kept and still says it was mined.
+- An operation resubmitted while a status request is in flight can be reported once more with its old reason.
+- Records are per bundler instance. Another instance does not know that an operation dropped here is pending there.
 
 ```
 # Request
