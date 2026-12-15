@@ -246,6 +246,7 @@ List of command line options for configuring the Pool.
   - The Redis store is best effort. In these rare cases records are not written or read until rundler restarts, and `rundler_getUserOperationStatus` returns no `dropReason`:
     - Single node: the server rejects the password (even once it is fixed).
     - Single node: the connection stays open but the server never replies.
+    - Single node: the endpoint moves to a new primary while the old connection stays open. Writes fail with `READONLY`; reads still work, and records whose delete fails are not served.
     - Cluster: every known node is replaced during a slot refresh.
 - `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds, from 1 to 31536000 (default: `172800`)
   - env: _POOL_DROP_STORE_TTL_SECS_

@@ -18,7 +18,7 @@
 //! bounded by a short timeout.
 
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use metrics::Counter;
 use metrics_derive::Metrics;
 use parking_lot::Mutex;
+use rand::seq::IteratorRandom;
 use rundler_types::pool::DroppedOp;
 
 mod memory;
@@ -103,43 +104,77 @@ fn validate_ttl(ttl: Duration) -> anyhow::Result<()> {
 /// Maximum number of hashes withheld while their delete is pending
 pub(crate) const MAX_WITHHELD: usize = 10_000;
 
+/// A hash withheld from readers until its record is deleted or replaced
+#[derive(Debug, Default)]
+struct PendingDelete {
+    /// deletes enqueued and not yet attempted
+    queued: u32,
+    /// the last attempted delete failed and needs a retry
+    failed: bool,
+}
+
 /// Records that are not served: those made at or before a unix time, set by the
 /// recorder when it loses an event or a delete, and those whose delete has not
 /// succeeded yet. See [`DropRecorder`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct NotBefore(Arc<AtomicU64>, Arc<Mutex<HashSet<B256>>>);
+pub(crate) struct NotBefore(Arc<AtomicU64>, Arc<Mutex<HashMap<B256, PendingDelete>>>);
 
 impl NotBefore {
     pub(crate) fn set(&self, unix_secs: u64) {
         self.0.fetch_max(unix_secs, Ordering::Relaxed);
     }
 
-    /// Withholds `hash` until [`Self::release`]. Returns false, withholding
-    /// nothing, when [`MAX_WITHHELD`] hashes are already withheld.
+    /// Withholds `hash` for a delete about to be enqueued. Returns false,
+    /// withholding nothing, when [`MAX_WITHHELD`] hashes are already withheld.
     pub(crate) fn withhold(&self, hash: B256) -> bool {
         let mut withheld = self.1.lock();
-        if withheld.len() >= MAX_WITHHELD && !withheld.contains(&hash) {
+        if withheld.len() >= MAX_WITHHELD && !withheld.contains_key(&hash) {
             return false;
         }
-        withheld.insert(hash);
+        withheld.entry(hash).or_default().queued += 1;
         true
     }
 
-    pub(crate) fn release(&self, hash: B256) {
-        self.1.lock().remove(&hash);
+    /// Records the result of an attempted delete, queued or retried
+    pub(crate) fn delete_done(&self, hash: B256, queued: bool, ok: bool) {
+        let mut withheld = self.1.lock();
+        let Some(pending) = withheld.get_mut(&hash) else {
+            return;
+        };
+        if queued {
+            pending.queued = pending.queued.saturating_sub(1);
+        }
+        pending.failed = !ok;
+        if pending.queued == 0 && !pending.failed {
+            withheld.remove(&hash);
+        }
+    }
+
+    /// A new record replaces the one a failed delete was for, unless another
+    /// delete for the hash is still queued behind it
+    pub(crate) fn record_written(&self, hash: B256) {
+        let mut withheld = self.1.lock();
+        if withheld.get(&hash).is_some_and(|p| p.queued == 0) {
+            withheld.remove(&hash);
+        }
     }
 
     pub(crate) fn clear_withheld(&self) {
         self.1.lock().clear();
     }
 
-    /// Up to `max` withheld hashes
-    pub(crate) fn withheld(&self, max: usize) -> Vec<B256> {
-        self.1.lock().iter().take(max).copied().collect()
+    /// Up to `max` hashes, chosen at random, whose delete failed and is not queued again
+    pub(crate) fn failed_deletes(&self, max: usize) -> Vec<B256> {
+        self.1
+            .lock()
+            .iter()
+            .filter(|(_, p)| p.failed && p.queued == 0)
+            .map(|(hash, _)| *hash)
+            .choose_multiple(&mut rand::thread_rng(), max)
     }
 
     fn allows(&self, hash: B256, op: &DroppedOp) -> bool {
-        op.dropped_at > self.0.load(Ordering::Relaxed) && !self.1.lock().contains(&hash)
+        op.dropped_at > self.0.load(Ordering::Relaxed) && !self.1.lock().contains_key(&hash)
     }
 }
 

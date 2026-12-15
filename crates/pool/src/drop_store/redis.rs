@@ -41,6 +41,9 @@ const CLUSTER_RETRIES: u32 = 1;
 /// cases records are not written or read until rundler restarts:
 /// - single node: the server rejects the password (even once it is fixed)
 /// - single node: the connection stays open but the server never replies
+/// - single node: the endpoint moves to a new primary while the old connection
+///   stays open, so writes fail with `READONLY`; reads still work, and records
+///   whose delete fails are withheld
 /// - cluster: every known node is replaced during a slot refresh
 ///
 /// One key space per chain must be used by one pool only.
