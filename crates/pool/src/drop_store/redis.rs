@@ -36,18 +36,12 @@ const CLUSTER_RETRIES: u32 = 1;
 
 /// Drop store backed by Redis, on a single node or a cluster.
 ///
-/// Connects lazily, so an unreachable Redis does not fail startup. The client
-/// reconnects after I/O errors; TCP keepalive turns a silently dead socket
-/// into an I/O error.
-///
-/// Accepted limitations, since the data is best effort:
-/// - Single node: if the server rejects the password, the store keeps failing
-///   until rundler restarts, even after the credential is fixed.
-/// - Single node: if the peer stays connected but never replies, the store does
-///   not recover until rundler restarts, and abandoned requests can accumulate
-///   in memory until then.
-/// - Cluster: requests can queue while slot refresh is failing; they clear when
-///   a refresh succeeds.
+/// Best effort. Connects lazily, so an unreachable Redis does not fail
+/// startup, and the client reconnects after connection errors. In these rare
+/// cases records are not written or read until rundler restarts:
+/// - single node: the server rejects the password (even once it is fixed)
+/// - single node: the connection stays open but the server never replies
+/// - cluster: every known node is replaced during a slot refresh
 ///
 /// Keys are `rundler:<chain_id>:dropped:<uo_hash>`, written with `SET ... EX <ttl>`.
 pub struct RedisDropStore {

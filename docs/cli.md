@@ -242,10 +242,10 @@ List of command line options for configuring the Pool.
   - env: _POOL_DROP_STORE_REDIS_URI_
 - `--pool.drop_store_redis_cluster`: Connect to `--pool.drop_store_redis_uri` as a Redis cluster, for example through a cluster configuration endpoint. Must be set for a cluster-mode endpoint. (default: `false`)
   - env: _POOL_DROP_STORE_REDIS_CLUSTER_
-  - Drop records are best effort, and the Redis store accepts these limitations:
-    - Single node: if the server rejects the password, the store keeps failing until rundler restarts, even after the credential is fixed.
-    - Single node: if the server stays connected but never replies, the store does not recover until rundler restarts, and abandoned requests can accumulate in memory until then.
-    - Cluster: requests can queue while slot refresh is failing; they clear when a refresh succeeds.
+  - The Redis store is best effort. In these rare cases records are not written or read until rundler restarts, and `rundler_getUserOperationStatus` returns no `dropReason`:
+    - Single node: the server rejects the password (even once it is fixed).
+    - Single node: the connection stays open but the server never replies.
+    - Cluster: every known node is replaced during a slot refresh.
 - `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds, from 1 to 31536000 (default: `172800`)
   - env: _POOL_DROP_STORE_TTL_SECS_
 
