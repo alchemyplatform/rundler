@@ -67,11 +67,7 @@ pub fn new_drop_store(
     chain_id: u64,
     ttl: Duration,
 ) -> anyhow::Result<Arc<dyn DropStore>> {
-    anyhow::ensure!(
-        ttl.as_secs() >= 1 && ttl.subsec_nanos() == 0 && ttl <= MAX_DROP_STORE_TTL,
-        "drop store TTL must be a whole number of seconds between 1 and {}, got {ttl:?}",
-        MAX_DROP_STORE_TTL.as_secs()
-    );
+    validate_ttl(ttl)?;
     if redis_uri.is_empty() {
         Ok(Arc::new(InMemoryDropStore::new(
             ttl,
@@ -85,6 +81,15 @@ pub fn new_drop_store(
             ttl,
         )?))
     }
+}
+
+fn validate_ttl(ttl: Duration) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        ttl.as_secs() >= 1 && ttl.subsec_nanos() == 0 && ttl <= MAX_DROP_STORE_TTL,
+        "drop store TTL must be a whole number of seconds between 1 and {}, got {ttl:?}",
+        MAX_DROP_STORE_TTL.as_secs()
+    );
+    Ok(())
 }
 
 #[derive(Metrics, Clone)]
