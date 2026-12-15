@@ -86,8 +86,8 @@ impl LocalPoolBuilder {
         self
     }
 
-    pub(crate) fn drop_store(&self) -> Option<Arc<dyn DropStore>> {
-        self.drop_store.as_ref().map(|r| r.store().clone())
+    pub(crate) fn drop_store_reader(&self) -> Option<&DropStoreReader> {
+        self.drop_store.as_ref()
     }
 
     /// Get a handle to the local pool server that can be used to make requests

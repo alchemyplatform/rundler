@@ -151,8 +151,12 @@ where
             }
         }
 
-        if let Some(store) = self.pool_builder.drop_store() {
-            let recorder = DropRecorder::new(store, DROP_STORE_WRITE_QUEUE_CAPACITY);
+        if let Some(reader) = self.pool_builder.drop_store_reader() {
+            let recorder = DropRecorder::new(
+                reader.store().clone(),
+                reader.not_before().clone(),
+                DROP_STORE_WRITE_QUEUE_CAPACITY,
+            );
             let events = self.event_sender.subscribe();
             let chain_updates = chain_subscriber.subscribe();
             task_spawner.spawn(Box::pin(recorder.run(events, chain_updates)));
