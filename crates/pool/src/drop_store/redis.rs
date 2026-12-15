@@ -1,0 +1,275 @@
+// This file is part of Rundler.
+//
+// Rundler is free software: you can redistribute it and/or modify it under the
+// terms of the GNU Lesser General Public License as published by the Free Software
+// Foundation, either version 3 of the License, or (at your option) any later version.
+//
+// Rundler is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+// without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along with Rundler.
+// If not, see https://www.gnu.org/licenses/.
+
+use std::time::Duration;
+
+use alloy_primitives::B256;
+use anyhow::Context;
+use async_trait::async_trait;
+use redis::{
+    Client, Cmd, FromRedisValue, IntoConnectionInfo,
+    aio::{ConnectionManager, ConnectionManagerConfig},
+    cluster::{ClusterClient, ClusterConfig},
+    cluster_async::ClusterConnection,
+    io::tcp::{TcpSettings, socket2::TcpKeepalive},
+};
+use rundler_types::pool::DroppedOp;
+
+use super::DropStore;
+
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
+/// Shorter than the recorder's write timeout, so a slow command fails here first
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Connection attempts per reconnect. A failed reconnect is retried on the next command.
+const RECONNECT_RETRIES: usize = 1;
+const CLUSTER_RETRIES: u32 = 1;
+
+/// Drop store backed by Redis, on a single node or a cluster.
+///
+/// Connects lazily, so an unreachable Redis does not fail startup. The client
+/// reconnects after I/O errors; TCP keepalive turns a silently dead socket
+/// into an I/O error.
+///
+/// Keys are `rundler:<chain_id>:dropped:<uo_hash>`, written with `SET ... EX <ttl>`.
+pub struct RedisDropStore {
+    conn: Connection,
+    chain_id: u64,
+    ttl_secs: u64,
+}
+
+#[derive(Clone)]
+enum Connection {
+    Single(ConnectionManager),
+    Cluster(ClusterConnection),
+}
+
+impl RedisDropStore {
+    /// Creates the store without connecting. Must be called within a Tokio runtime.
+    pub fn new(uri: &str, cluster: bool, chain_id: u64, ttl: Duration) -> anyhow::Result<Self> {
+        let info = uri
+            .into_connection_info()
+            .context("invalid drop store redis uri")?
+            .set_tcp_settings(tcp_settings());
+        let conn = if cluster {
+            let client = ClusterClient::builder([info])
+                .retries(CLUSTER_RETRIES)
+                .tcp_settings(tcp_settings())
+                .build()
+                .context("invalid drop store redis cluster config")?;
+            let config = ClusterConfig::new()
+                .set_connection_timeout(CONNECTION_TIMEOUT)
+                .set_response_timeout(RESPONSE_TIMEOUT);
+            Connection::Cluster(client.get_pending_async_connection_with_config(config))
+        } else {
+            let client = Client::open(info).context("invalid drop store redis uri")?;
+            let config = ConnectionManagerConfig::new()
+                .set_connection_timeout(Some(CONNECTION_TIMEOUT))
+                .set_response_timeout(Some(RESPONSE_TIMEOUT))
+                .set_number_of_retries(RECONNECT_RETRIES);
+            Connection::Single(
+                ConnectionManager::new_lazy_with_config(client, config)
+                    .context("failed to create drop store redis connection")?,
+            )
+        };
+        Ok(Self {
+            conn,
+            chain_id,
+            ttl_secs: ttl.as_secs(),
+        })
+    }
+
+    fn key(&self, hash: B256) -> String {
+        format!("rundler:{}:dropped:{hash:?}", self.chain_id)
+    }
+
+    async fn query<T: FromRedisValue>(&self, cmd: &Cmd) -> anyhow::Result<T> {
+        let result = match self.conn.clone() {
+            Connection::Single(mut conn) => cmd.query_async(&mut conn).await,
+            Connection::Cluster(mut conn) => cmd.query_async(&mut conn).await,
+        };
+        Ok(result?)
+    }
+}
+
+fn tcp_settings() -> TcpSettings {
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(5))
+        .with_retries(3);
+    let settings = TcpSettings::default()
+        .set_nodelay(true)
+        .set_keepalive(keepalive);
+    // bounds how long unacknowledged writes keep a dead socket open
+    #[cfg(target_os = "linux")]
+    let settings = settings.set_user_timeout(Duration::from_secs(30));
+    settings
+}
+
+#[async_trait]
+impl DropStore for RedisDropStore {
+    async fn record(&self, hash: B256, op: DroppedOp) -> anyhow::Result<()> {
+        let value = serde_json::to_string(&op)?;
+        self.query(
+            redis::cmd("SET")
+                .arg(self.key(hash))
+                .arg(value)
+                .arg("EX")
+                .arg(self.ttl_secs),
+        )
+        .await
+    }
+
+    async fn get(&self, hash: B256) -> anyhow::Result<Option<DroppedOp>> {
+        let value: Option<String> = self.query(redis::cmd("GET").arg(self.key(hash))).await?;
+        value
+            .map(|v| serde_json::from_str(&v).context("invalid drop store record"))
+            .transpose()
+    }
+
+    async fn delete(&self, hash: B256) -> anyhow::Result<()> {
+        self.query(redis::cmd("DEL").arg(self.key(hash))).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Address;
+    use rundler_types::pool::DropReasonCode;
+
+    use super::*;
+
+    fn dropped_op() -> DroppedOp {
+        DroppedOp {
+            code: DropReasonCode::Replaced,
+            message: Some("replaced by an operation with higher fees".to_string()),
+            replaced_by: Some(B256::random()),
+            entry_point: Address::random(),
+            dropped_at: 1_700_000_000,
+            dropped_at_block: Some(123),
+        }
+    }
+
+    #[tokio::test]
+    async fn key_format() {
+        let store = RedisDropStore::new(
+            "redis://127.0.0.1:6379",
+            false,
+            8453,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert_eq!(
+            store.key(B256::repeat_byte(0xab)),
+            format!("rundler:8453:dropped:0x{}", "ab".repeat(32))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_uri_rejected() {
+        assert!(RedisDropStore::new("not a uri", false, 1, Duration::from_secs(60)).is_err());
+        assert!(RedisDropStore::new("not a uri", true, 1, Duration::from_secs(60)).is_err());
+        // TLS is not compiled in
+        assert!(
+            RedisDropStore::new("rediss://127.0.0.1:6379", false, 1, Duration::from_secs(60))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unreachable_redis_fails_fast() {
+        for cluster in [false, true] {
+            // nothing listens on port 1
+            let store =
+                RedisDropStore::new("redis://127.0.0.1:1", cluster, 1, Duration::from_secs(60))
+                    .unwrap();
+            for _ in 0..2 {
+                let result =
+                    tokio::time::timeout(Duration::from_secs(5), store.get(B256::ZERO)).await;
+                assert!(
+                    result.expect("should fail fast").is_err(),
+                    "cluster {cluster}"
+                );
+            }
+        }
+    }
+
+    /// Runs against a real Redis when `DROP_STORE_TEST_REDIS_URI` is set, for example
+    /// `redis://127.0.0.1:6379`. Set `DROP_STORE_TEST_REDIS_CLUSTER=1` for a cluster.
+    #[tokio::test]
+    async fn real_redis_round_trip() {
+        let Ok(uri) = std::env::var("DROP_STORE_TEST_REDIS_URI") else {
+            return;
+        };
+        let cluster = std::env::var("DROP_STORE_TEST_REDIS_CLUSTER").is_ok_and(|v| v == "1");
+        let store = RedisDropStore::new(&uri, cluster, 31337, Duration::from_secs(60)).unwrap();
+
+        // Random keys land in different cluster slots, so a cluster run exercises routing
+        for _ in 0..20 {
+            let hash = B256::random();
+            let op = dropped_op();
+
+            assert_eq!(store.get(hash).await.unwrap(), None);
+            store.record(hash, op.clone()).await.unwrap();
+            assert_eq!(store.get(hash).await.unwrap(), Some(op));
+
+            let ttl: i64 = store
+                .query(redis::cmd("TTL").arg(store.key(hash)))
+                .await
+                .unwrap();
+            assert!(ttl > 0 && ttl <= 60, "ttl {ttl}");
+
+            store.delete(hash).await.unwrap();
+            assert_eq!(store.get(hash).await.unwrap(), None);
+        }
+    }
+
+    /// Keeps writing and reading for `DROP_STORE_TEST_REDIS_SOAK_SECS` seconds, logging
+    /// failures, and requires the last operation to succeed. Restart or stop Redis while
+    /// it runs to see the store recover without being recreated.
+    #[tokio::test]
+    async fn real_redis_soak() {
+        let (Ok(uri), Ok(secs)) = (
+            std::env::var("DROP_STORE_TEST_REDIS_URI"),
+            std::env::var("DROP_STORE_TEST_REDIS_SOAK_SECS"),
+        ) else {
+            return;
+        };
+        let cluster = std::env::var("DROP_STORE_TEST_REDIS_CLUSTER").is_ok_and(|v| v == "1");
+        let store = RedisDropStore::new(&uri, cluster, 31337, Duration::from_secs(60)).unwrap();
+        let test_start = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(secs.parse().unwrap());
+
+        let mut last_ok = false;
+        while tokio::time::Instant::now() < deadline {
+            let hash = B256::random();
+            let op = dropped_op();
+            let started = std::time::Instant::now();
+            let result = async {
+                store.record(hash, op.clone()).await?;
+                anyhow::ensure!(store.get(hash).await? == Some(op), "record mismatch");
+                Ok(())
+            }
+            .await;
+            let elapsed = started.elapsed();
+            let at = test_start.elapsed().as_secs_f32();
+            match &result {
+                Ok(()) if !last_ok => println!("{at:.1}s: ok again, took {elapsed:?}"),
+                Err(error) => println!("{at:.1}s: failed, took {elapsed:?}: {error:#}"),
+                Ok(()) => {}
+            }
+            last_ok = result.is_ok();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(last_ok, "store did not recover before the soak ended");
+    }
+}
