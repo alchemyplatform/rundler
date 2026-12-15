@@ -412,6 +412,8 @@ const POST_EXEC_TX_TYPE: &str = "0x7d";
 ///
 /// The text is decoded again, accepting a key written twice with the same value, such as the
 /// `type` of a post-exec (`0x7D`) transaction, but not a key written twice with different values.
+/// alloy has already merged any duplicate keys in a pending block before it gets here.
+///
 /// If the block still doesn't decode and its last transaction is a post-exec transaction without
 /// a sender that doesn't decode on its own, the block is decoded without it: it's a system
 /// transaction, which chain sync has no use for. Otherwise this returns `None`.
@@ -670,8 +672,11 @@ mod tests {
         remove_tx_sender(&mut missing_sender, 3);
         let mut null_sender = post_exec_block();
         null_sender["transactions"][3]["from"] = Value::Null;
+        let mut zero_sender_bad_index = post_exec_block();
+        zero_sender_bad_index["transactions"][3]["from"] = json!(Address::ZERO);
+        zero_sender_bad_index["transactions"][3]["transactionIndex"] = json!("not a number");
 
-        for response in [missing_sender, null_sender] {
+        for response in [missing_sender, null_sender, zero_sender_bad_index] {
             let block = provider_returning(response.to_string())
                 .get_full_block(BlockId::hash(POST_EXEC_BLOCK_HASH))
                 .await
