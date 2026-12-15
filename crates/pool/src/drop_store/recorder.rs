@@ -98,14 +98,15 @@ enum WriteCmd {
     Delete(B256),
 }
 
-/// Records every non-mined `RemovedOp` pool event in a drop store, and deletes
+/// Records every `RemovedOp` pool event that has a drop reason (see
+/// `OpRemovalReason::drop_reason`) in a drop store, and deletes
 /// the record when the same hash is added to the pool again (`ReceivedOp`), put
 /// back by a reorg (`RestoredOp`), or mined.
 ///
 /// A wrong record is worse than a missing one. An operation can be mined after it
-/// was dropped (its bundle was already sent), and a builder can reject an operation
-/// that was just mined, so records for mined hashes are deleted and, for a while,
-/// not written. If the recorder loses an event or a delete, it can no longer tell
+/// was dropped (its bundle was already sent), and the drop event can reach the
+/// recorder after the block that mined it, so records for mined hashes are deleted
+/// and, for a while, not written. If the recorder loses an event or a delete, it can no longer tell
 /// which records are stale, so it stops all earlier records from being served.
 ///
 /// Store writes happen on a separate writer behind a bounded queue, so a slow
@@ -232,7 +233,7 @@ impl DropRecorder {
                     op_hash,
                     DroppedOp {
                         code: drop_reason.code,
-                        message: drop_reason.message,
+                        message: Some(drop_reason.message),
                         replaced_by: drop_reason.replaced_by,
                         entry_point: event.entry_point,
                         dropped_at: self.stamp(),
@@ -366,10 +367,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use alloy_primitives::{Address, U256};
-    use rundler_types::{
-        Timestamp,
-        pool::{DropReasonCode, OpRejection, OpRejectionKind},
-    };
+    use rundler_types::{Timestamp, pool::DropReasonCode};
 
     use super::*;
     use crate::{
@@ -418,14 +416,11 @@ mod tests {
         }
     }
 
-    fn rejected(hash: B256) -> WithEntryPoint<OpPoolEvent> {
+    fn expired(hash: B256) -> WithEntryPoint<OpPoolEvent> {
         removed(
             hash,
-            OpRemovalReason::Rejected {
-                rejection: OpRejection::new(
-                    OpRejectionKind::FailedInBundle,
-                    "AA25 invalid account nonce",
-                ),
+            OpRemovalReason::Expired {
+                valid_until: Timestamp::new(100),
             },
         )
     }
@@ -487,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_is_recorded_with_message_and_block() {
+    fn drop_is_recorded_with_message_and_block() {
         let (mut recorder, _) = recorder();
         recorder.handle_chain_update(&ChainUpdate {
             latest_block_number: 42,
@@ -501,20 +496,15 @@ mod tests {
         });
 
         let hash = B256::repeat_byte(1);
-        let Some(WriteCmd::Record(h, op)) = recorder.handle_event(removed(
-            hash,
-            OpRemovalReason::Rejected {
-                rejection: OpRejection::new(
-                    OpRejectionKind::FailedInBundle,
-                    "AA21 didn't pay prefund",
-                ),
-            },
-        )) else {
+        let Some(WriteCmd::Record(h, op)) = recorder.handle_event(expired(hash)) else {
             panic!("expected a record");
         };
         assert_eq!(h, hash);
-        assert_eq!(op.code, DropReasonCode::Rejected);
-        assert_eq!(op.message.as_deref(), Some("AA21 didn't pay prefund"));
+        assert_eq!(op.code, DropReasonCode::Expired);
+        assert_eq!(
+            op.message.as_deref(),
+            Some("valid time range ended at unix time 100")
+        );
         assert_eq!(op.entry_point, EP);
         assert_eq!(op.dropped_at_block, Some(42));
     }
@@ -527,6 +517,7 @@ mod tests {
             B256::repeat_byte(1),
             OpRemovalReason::Replaced {
                 replaced_by: new_hash,
+                sent_in_bundle: false,
             },
         )) else {
             panic!("expected a record");
@@ -546,17 +537,15 @@ mod tests {
         let dropped = B256::repeat_byte(1);
         let re_added = B256::repeat_byte(2);
         let mined = B256::repeat_byte(3);
+        events_tx.send(expired(dropped)).unwrap();
+        let no_reason = B256::repeat_byte(5);
         events_tx
-            .send(removed(dropped, OpRemovalReason::PoolSizeExceeded))
+            .send(removed(no_reason, OpRemovalReason::PoolSizeExceeded))
             .unwrap();
-        events_tx
-            .send(removed(re_added, OpRemovalReason::Cancelled))
-            .unwrap();
+        events_tx.send(expired(re_added)).unwrap();
         events_tx.send(received(re_added)).unwrap();
         let restored = B256::repeat_byte(4);
-        events_tx
-            .send(removed(restored, OpRemovalReason::Requested))
-            .unwrap();
+        events_tx.send(expired(restored)).unwrap();
         events_tx
             .send(WithEntryPoint {
                 entry_point: EP,
@@ -577,7 +566,8 @@ mod tests {
         handle.await.unwrap();
 
         let record = store.get(dropped).await.unwrap().unwrap();
-        assert_eq!(record.code, DropReasonCode::PoolFull);
+        assert_eq!(record.code, DropReasonCode::Expired);
+        assert_eq!(store.get(no_reason).await.unwrap(), None);
         assert!(record.dropped_at > 0);
         assert_eq!(store.get(re_added).await.unwrap(), None);
         assert_eq!(store.get(restored).await.unwrap(), None);
@@ -607,6 +597,7 @@ mod tests {
                 hash,
                 OpRemovalReason::Replaced {
                     replaced_by: B256::repeat_byte(2),
+                    sent_in_bundle: false,
                 },
             ))
             .expect("drop is recorded");
@@ -619,15 +610,15 @@ mod tests {
         assert_eq!(reader.get(hash).await, None);
     }
 
-    /// The builder rejects an op (for example with a used nonce) just after it was mined
+    /// The drop event reaches the recorder after the block that mined the op
     #[tokio::test]
-    async fn rejection_after_mined_is_not_recorded() {
+    async fn drop_event_after_mined_is_not_recorded() {
         let (mut recorder, reader) = recorder_and_reader();
         let hash = B256::repeat_byte(1);
 
         let cmds = recorder.handle_chain_update(&mined(hash));
         write(reader.store(), cmds).await;
-        assert_eq!(recorder.handle_event(rejected(hash)), None);
+        assert_eq!(recorder.handle_event(expired(hash)), None);
         assert_eq!(reader.get(hash).await, None);
     }
 
@@ -636,7 +627,7 @@ mod tests {
         let (mut recorder, reader) = recorder_and_reader();
         let hash = B256::repeat_byte(1);
 
-        let mut cmds = vec![recorder.handle_event(rejected(hash)).unwrap()];
+        let mut cmds = vec![recorder.handle_event(expired(hash)).unwrap()];
         cmds.extend(recorder.handle_chain_update(&mined(hash)));
         cmds.extend(recorder.handle_chain_update(&ChainUpdate {
             unmined_ops: vec![mined_op(hash)],
@@ -646,7 +637,7 @@ mod tests {
         assert_eq!(reader.get(hash).await, None);
 
         // no longer mined, so a new drop is a real one
-        let cmd = recorder.handle_event(rejected(hash)).unwrap();
+        let cmd = recorder.handle_event(expired(hash)).unwrap();
         write(reader.store(), vec![cmd]).await;
         assert!(reader.get(hash).await.is_some());
     }
@@ -659,7 +650,7 @@ mod tests {
             ..mined(B256::ZERO)
         });
         assert_eq!(cmds, vec![]);
-        assert!(recorder.handle_event(rejected(B256::ZERO)).is_some());
+        assert!(recorder.handle_event(expired(B256::ZERO)).is_some());
     }
 
     #[test]
@@ -679,16 +670,16 @@ mod tests {
         let queued = B256::repeat_byte(2);
         let after = B256::repeat_byte(3);
 
-        let cmd = recorder.handle_event(rejected(before)).unwrap();
+        let cmd = recorder.handle_event(expired(before)).unwrap();
         write(reader.store(), vec![cmd]).await;
         assert!(reader.get(before).await.is_some());
 
         // handled before the loss, written after it
-        let queued_cmd = recorder.handle_event(rejected(queued)).unwrap();
+        let queued_cmd = recorder.handle_event(expired(queued)).unwrap();
         recorder.invalidate_earlier_records();
         // the next second
         recorder.last_stamp += 1;
-        let after_cmd = recorder.handle_event(rejected(after)).unwrap();
+        let after_cmd = recorder.handle_event(expired(after)).unwrap();
         write(reader.store(), vec![queued_cmd, after_cmd]).await;
 
         assert_eq!(reader.get(before).await, None);
@@ -700,7 +691,7 @@ mod tests {
     async fn lagged_events_invalidate_earlier_records() {
         let (mut recorder, reader) = recorder_and_reader();
         let earlier = B256::repeat_byte(1);
-        let cmd = recorder.handle_event(rejected(earlier)).unwrap();
+        let cmd = recorder.handle_event(expired(earlier)).unwrap();
         write(reader.store(), vec![cmd]).await;
 
         let (events_tx, events_rx) = broadcast::channel(1);
@@ -718,7 +709,7 @@ mod tests {
     async fn lagged_chain_updates_invalidate_earlier_records() {
         let (mut recorder, reader) = recorder_and_reader();
         let earlier = B256::repeat_byte(1);
-        let cmd = recorder.handle_event(rejected(earlier)).unwrap();
+        let cmd = recorder.handle_event(expired(earlier)).unwrap();
         write(reader.store(), vec![cmd]).await;
 
         let (events_tx, events_rx) = broadcast::channel(16);
@@ -792,7 +783,7 @@ mod tests {
         let (mut recorder, reader, store, tx) = flaky_writer();
         let hash = B256::repeat_byte(1);
         {
-            let cmd = recorder.handle_event(rejected(hash)).unwrap();
+            let cmd = recorder.handle_event(expired(hash)).unwrap();
             recorder.enqueue(&tx, cmd);
         }
         settle().await;
@@ -819,7 +810,7 @@ mod tests {
         let (mut recorder, reader, _store, tx) = flaky_writer();
         let hash = B256::repeat_byte(1);
         {
-            let cmd = recorder.handle_event(rejected(hash)).unwrap();
+            let cmd = recorder.handle_event(expired(hash)).unwrap();
             recorder.enqueue(&tx, cmd);
         }
         {
@@ -832,7 +823,13 @@ mod tests {
         // dropped again: the new record replaces the stale one
         tx.send(
             recorder
-                .handle_event(removed(hash, OpRemovalReason::PoolSizeExceeded))
+                .handle_event(removed(
+                    hash,
+                    OpRemovalReason::Replaced {
+                        replaced_by: B256::repeat_byte(9),
+                        sent_in_bundle: false,
+                    },
+                ))
                 .unwrap(),
         )
         .await
@@ -840,7 +837,7 @@ mod tests {
         settle().await;
         assert_eq!(
             reader.get(hash).await.unwrap().code,
-            DropReasonCode::PoolFull
+            DropReasonCode::Replaced
         );
     }
 
@@ -849,7 +846,7 @@ mod tests {
         let (mut recorder, reader, _store, tx) = flaky_writer();
         let earlier = B256::repeat_byte(1);
         {
-            let cmd = recorder.handle_event(rejected(earlier)).unwrap();
+            let cmd = recorder.handle_event(expired(earlier)).unwrap();
             recorder.enqueue(&tx, cmd);
         }
         settle().await;
@@ -872,7 +869,7 @@ mod tests {
     async fn delete_is_withheld_while_queued() {
         let (mut recorder, reader) = recorder_and_reader();
         let hash = B256::repeat_byte(1);
-        let cmd = recorder.handle_event(rejected(hash)).unwrap();
+        let cmd = recorder.handle_event(expired(hash)).unwrap();
         write(reader.store(), vec![cmd]).await;
 
         // mined, and the delete waits behind other writes: nothing drains this queue
@@ -886,7 +883,7 @@ mod tests {
         let (mut recorder, reader, store, tx) = flaky_writer();
         let hash = B256::repeat_byte(1);
         // dropped, then re-added before the record is written; the delete fails
-        let cmd = recorder.handle_event(rejected(hash)).unwrap();
+        let cmd = recorder.handle_event(expired(hash)).unwrap();
         recorder.enqueue(&tx, cmd);
         let cmd = recorder.handle_event(received(hash)).unwrap();
         recorder.enqueue(&tx, cmd);

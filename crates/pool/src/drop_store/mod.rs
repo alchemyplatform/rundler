@@ -274,7 +274,7 @@ mod tests {
         async fn get(&self, _hash: B256) -> anyhow::Result<Option<DroppedOp>> {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(Some(DroppedOp {
-                code: DropReasonCode::Other,
+                code: DropReasonCode::Expired,
                 message: None,
                 replaced_by: None,
                 entry_point: Address::ZERO,

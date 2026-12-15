@@ -34,9 +34,9 @@ use rundler_types::{
     EntityUpdate, EntryPointAbiVersion, UserOperation, UserOperationId, UserOperationPermissions,
     UserOperationVariant,
     pool::{
-        BundleOutcome, DroppedOp, MempoolError, NewHead, OpToRemove, PaymasterMetadata, Pool,
-        PoolError, PoolOperation, PoolOperationStatus, PoolOperationSummary, PoolResult,
-        Reputation, ReputationStatus, StakeStatus,
+        BundleOutcome, DroppedOp, MempoolError, NewHead, PaymasterMetadata, Pool, PoolError,
+        PoolOperation, PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation,
+        ReputationStatus, StakeStatus,
     },
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -271,7 +271,7 @@ impl Pool for LocalPoolHandle {
         }
     }
 
-    async fn remove_ops(&self, entry_point: Address, ops: Vec<OpToRemove>) -> PoolResult<()> {
+    async fn remove_ops(&self, entry_point: Address, ops: Vec<B256>) -> PoolResult<()> {
         let req = ServerRequestKind::RemoveOps { entry_point, ops };
         let resp = self.send(req).await?;
         match resp {
@@ -626,7 +626,7 @@ impl LocalPoolServerRunner {
         Ok(None)
     }
 
-    fn remove_ops(&self, entry_point: Address, ops: &[OpToRemove]) -> PoolResult<()> {
+    fn remove_ops(&self, entry_point: Address, ops: &[B256]) -> PoolResult<()> {
         let mempool = self.get_pool(entry_point)?;
         mempool.remove_operations(ops);
         Ok(())
@@ -1037,7 +1037,7 @@ enum ServerRequestKind {
     },
     RemoveOps {
         entry_point: Address,
-        ops: Vec<OpToRemove>,
+        ops: Vec<B256>,
     },
     RemoveOpById {
         entry_point: Address,

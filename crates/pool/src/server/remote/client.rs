@@ -25,9 +25,9 @@ use rundler_types::{
     EntityUpdate, UserOperationId, UserOperationPermissions, UserOperationVariant,
     chain::ChainSpec,
     pool::{
-        BundleOutcome, DroppedOp, NewHead, OpToRemove, PaymasterMetadata, Pool, PoolError,
-        PoolOperation, PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation,
-        ReputationStatus, StakeStatus,
+        BundleOutcome, DroppedOp, NewHead, PaymasterMetadata, Pool, PoolError, PoolOperation,
+        PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation, ReputationStatus,
+        StakeStatus,
     },
 };
 use rundler_utils::retry::{self, UnlimitedRetryOpts};
@@ -364,15 +364,13 @@ impl Pool for RemotePoolClient {
         }
     }
 
-    async fn remove_ops(&self, entry_point: Address, ops: Vec<OpToRemove>) -> PoolResult<()> {
-        let (hashes, rejections) = protos::split_ops_to_remove(ops);
+    async fn remove_ops(&self, entry_point: Address, ops: Vec<B256>) -> PoolResult<()> {
         let res = self
             .op_pool_client
             .clone()
             .remove_ops(RemoveOpsRequest {
                 entry_point: entry_point.to_vec(),
-                hashes,
-                rejections,
+                hashes: ops.into_iter().map(|h| h.to_proto_bytes()).collect(),
             })
             .await
             .map_err(anyhow::Error::from)?

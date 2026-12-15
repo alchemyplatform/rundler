@@ -15,8 +15,7 @@ use std::{fmt::Display, time::Duration};
 
 use alloy_primitives::{Address, B256};
 use rundler_types::{
-    Entity, EntityType, Timestamp, UserOperation, UserOperationVariant,
-    pool::{DropReasonCode, OpRejection, OpRejectionKind},
+    Entity, EntityType, Timestamp, UserOperation, UserOperationVariant, pool::DropReasonCode,
 };
 use rundler_utils::strs;
 
@@ -43,17 +42,17 @@ pub enum OpPoolEvent {
         /// Operation entities
         entities: EntitySummary,
     },
+    /// An operation was put back in the pool because the block that mined it was reorged out
+    RestoredOp {
+        /// Operation hash
+        op_hash: B256,
+    },
     /// An operation was removed from the pool
     RemovedOp {
         /// Operation hash
         op_hash: B256,
         /// Removal reason
         reason: OpRemovalReason,
-    },
-    /// An operation was put back in the pool because the block that mined it was reorged out
-    RestoredOp {
-        /// Operation hash
-        op_hash: B256,
     },
     /// An operation was marked as a poison-UO suspect
     MarkedSuspect {
@@ -125,16 +124,8 @@ pub enum EntityReputation {
 /// Reason an operation was removed from the pool
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpRemovalReason {
-    /// Removal was requested without a reason, for example by a builder that
-    /// predates rejection reasons
+    /// Removal was requested
     Requested,
-    /// Removal was requested by the operation's sender via `remove_op_by_id`
-    Cancelled,
-    /// A bundle builder rejected the operation
-    Rejected {
-        /// Why the builder rejected the operation
-        rejection: OpRejection,
-    },
     /// Op was mined
     Mined {
         /// Mined at block number
@@ -163,21 +154,24 @@ pub enum OpRemovalReason {
         /// The throttled entity
         entity: Entity,
     },
-    /// Op was removed because it expired
+    /// Op was removed because its onchain valid time range ended, so the entry point
+    /// refuses it from now on
     Expired {
         /// Op was valid until this timestamp
         valid_until: Timestamp,
+    },
+    /// Op was removed because its bundler sponsorship expired. Only the bundler
+    /// enforces this.
+    SponsorshipExpired {
+        /// Time until which the sponsorship was valid
+        valid_until: Timestamp,
+        /// Whether the op was ever in a bundle that was sent
+        sent_in_bundle: bool,
     },
     /// Op was removed because it stayed in the pool longer than the configured maximum
     ExceededMaxTimeInPool {
         /// The configured maximum
         max_time_in_pool: Duration,
-    },
-    PoolSizeExceeded,
-    /// Op was replaced by another operation with higher fees
-    Replaced {
-        /// Hash of the new operation that replaced this one
-        replaced_by: B256,
     },
     /// Op was removed because another operation with the same sender and
     /// nonce was mined, typically the op it replaced, from a bundle that was
@@ -186,111 +180,20 @@ pub enum OpRemovalReason {
         /// Hash of the mined operation
         mined_hash: B256,
     },
+    PoolSizeExceeded,
+    /// Op was replaced by another operation with higher fees
+    Replaced {
+        /// Hash of the new operation that replaced this one
+        replaced_by: B256,
+        /// Whether the replaced op was ever in a bundle that was sent
+        sent_in_bundle: bool,
+    },
     /// Op was removed because the provider terminally rejected its
     /// single-operation bundle
     TerminalRpcError,
     /// Op was removed because, while isolated as a suspect, it repeatedly
     /// failed submission with non-terminal RPC errors
     RepeatedNonTerminalRpcFailure,
-}
-
-/// Public view of a non-mined removal, see [`OpRemovalReason::drop_reason`]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DropReason {
-    pub(crate) code: DropReasonCode,
-    pub(crate) message: Option<String>,
-    pub(crate) replaced_by: Option<B256>,
-}
-
-impl OpRemovalReason {
-    /// Maps the removal to its public drop reason. Returns `None` for `Mined`,
-    /// which is not a drop.
-    pub(crate) fn drop_reason(&self) -> Option<DropReason> {
-        let (code, message, replaced_by) = match self {
-            OpRemovalReason::Mined { .. } => return None,
-            OpRemovalReason::Requested => (DropReasonCode::Other, None, None),
-            OpRemovalReason::Cancelled => (
-                DropReasonCode::Cancelled,
-                Some("dropped on request".to_string()),
-                None,
-            ),
-            OpRemovalReason::Rejected { rejection } => {
-                let code = match rejection.kind {
-                    OpRejectionKind::FailedRevalidation | OpRejectionKind::FailedInBundle => {
-                        DropReasonCode::Rejected
-                    }
-                    OpRejectionKind::InvalidTimeRange => DropReasonCode::Expired,
-                    OpRejectionKind::ConditionNotMet => DropReasonCode::ConditionNotMet,
-                    OpRejectionKind::StaleEip7702Auth => DropReasonCode::StaleAuthorization,
-                };
-                (code, Some(rejection.message.clone()), None)
-            }
-            OpRemovalReason::ThrottledAndOld { .. } => (
-                DropReasonCode::EntityThrottled,
-                Some("uses a throttled entity and was too old".to_string()),
-                None,
-            ),
-            OpRemovalReason::EntityRemoved { entity } => (
-                DropReasonCode::EntityThrottled,
-                Some(format!(
-                    "all operations using {} were removed",
-                    entity.describe()
-                )),
-                None,
-            ),
-            OpRemovalReason::EntityThrottled { entity } => (
-                DropReasonCode::EntityThrottled,
-                Some(format!("{} was throttled", entity.describe())),
-                None,
-            ),
-            OpRemovalReason::Expired { valid_until } => (
-                DropReasonCode::Expired,
-                Some(format!(
-                    "expired at unix time {}",
-                    valid_until.seconds_since_epoch()
-                )),
-                None,
-            ),
-            OpRemovalReason::ExceededMaxTimeInPool { max_time_in_pool } => (
-                DropReasonCode::Expired,
-                Some(format!(
-                    "stayed in the mempool longer than its maximum of {} seconds",
-                    max_time_in_pool.as_secs()
-                )),
-                None,
-            ),
-            OpRemovalReason::PoolSizeExceeded => (
-                DropReasonCode::PoolFull,
-                Some("evicted because the pool reached its size limit".to_string()),
-                None,
-            ),
-            OpRemovalReason::Replaced { replaced_by } => (
-                DropReasonCode::Replaced,
-                Some("replaced by an operation with higher fees".to_string()),
-                Some(*replaced_by),
-            ),
-            OpRemovalReason::SameNonceMined { mined_hash } => (
-                DropReasonCode::Replaced,
-                Some("another operation with the same sender and nonce was mined".to_string()),
-                Some(*mined_hash),
-            ),
-            OpRemovalReason::TerminalRpcError => (
-                DropReasonCode::SubmissionFailed,
-                Some("the node rejected a bundle containing only this operation".to_string()),
-                None,
-            ),
-            OpRemovalReason::RepeatedNonTerminalRpcFailure => (
-                DropReasonCode::SubmissionFailed,
-                Some("bundle submission repeatedly failed".to_string()),
-                None,
-            ),
-        };
-        Some(DropReason {
-            code,
-            message,
-            replaced_by,
-        })
-    }
 }
 
 /// What triggered a UO being marked suspect. See
@@ -313,6 +216,80 @@ impl EntitySummary {
             EntityType::Aggregator => self.aggregator = Some(status),
             EntityType::Factory => self.factory = Some(status),
         };
+    }
+}
+
+/// Public view of a removal, see [`OpRemovalReason::drop_reason`]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DropReason {
+    pub(crate) code: DropReasonCode,
+    pub(crate) message: String,
+    pub(crate) replaced_by: Option<B256>,
+}
+
+impl OpRemovalReason {
+    /// Maps the removal to the drop reason callers are told, if any.
+    ///
+    /// A caller may act on a reason, for example resend an operation it believes is dead,
+    /// so only removals that cannot be misleading have one:
+    /// - Removals the chain enforces (`Expired`, `SameNonceMined`): the operation can
+    ///   no longer be mined.
+    /// - `Replaced` and `SponsorshipExpired`, which only this bundler enforces, unless
+    ///   the operation was ever in a bundle that was sent. That bundle can still be
+    ///   mined, with the operation in it.
+    ///
+    /// Every other removal has no drop reason.
+    pub(crate) fn drop_reason(&self) -> Option<DropReason> {
+        let (code, message, replaced_by) = match self {
+            OpRemovalReason::Expired { valid_until } => (
+                DropReasonCode::Expired,
+                format!(
+                    "valid time range ended at unix time {}",
+                    valid_until.seconds_since_epoch()
+                ),
+                None,
+            ),
+            OpRemovalReason::SameNonceMined { mined_hash } => (
+                DropReasonCode::Replaced,
+                "another operation with the same sender and nonce was mined".to_string(),
+                Some(*mined_hash),
+            ),
+            OpRemovalReason::Replaced {
+                replaced_by,
+                sent_in_bundle: false,
+            } => (
+                DropReasonCode::Replaced,
+                "replaced by an operation with higher fees".to_string(),
+                Some(*replaced_by),
+            ),
+            OpRemovalReason::SponsorshipExpired {
+                valid_until,
+                sent_in_bundle: false,
+            } => (
+                DropReasonCode::SponsorshipExpired,
+                format!(
+                    "bundler sponsorship expired at unix time {}",
+                    valid_until.seconds_since_epoch()
+                ),
+                None,
+            ),
+            OpRemovalReason::Replaced { .. }
+            | OpRemovalReason::SponsorshipExpired { .. }
+            | OpRemovalReason::Requested
+            | OpRemovalReason::Mined { .. }
+            | OpRemovalReason::ThrottledAndOld { .. }
+            | OpRemovalReason::EntityRemoved { .. }
+            | OpRemovalReason::EntityThrottled { .. }
+            | OpRemovalReason::ExceededMaxTimeInPool { .. }
+            | OpRemovalReason::PoolSizeExceeded
+            | OpRemovalReason::TerminalRpcError
+            | OpRemovalReason::RepeatedNonTerminalRpcFailure => return None,
+        };
+        Some(DropReason {
+            code,
+            message,
+            replaced_by,
+        })
     }
 }
 
@@ -346,19 +323,17 @@ impl Display for OpPoolEvent {
                     op.max_priority_fee_per_gas(),
                 )
             }
+            OpPoolEvent::RestoredOp { op_hash } => {
+                write!(
+                    f,
+                    "Restored op to pool after reorg.    Op hash: {:?}",
+                    op_hash
+                )
+            }
             OpPoolEvent::RemovedOp { op_hash, reason } => {
                 write!(f, "Removed op from pool.    Op hash: {:?}", op_hash)?;
                 match reason {
-                    OpRemovalReason::Rejected { rejection } => {
-                        // Revert strings can contain line breaks; keep the log entry on one line
-                        write!(
-                            f,
-                            "    Reason: Rejected {{ {}: {} }}",
-                            rejection.kind,
-                            rejection.message.escape_debug()
-                        )
-                    }
-                    OpRemovalReason::Replaced { replaced_by } => {
+                    OpRemovalReason::Replaced { replaced_by, .. } => {
                         write!(
                             f,
                             "    Reason: Replaced {{ replaced_by: {:?} }}",
@@ -367,13 +342,6 @@ impl Display for OpPoolEvent {
                     }
                     _ => write!(f, "    Reason: {:?}", reason),
                 }
-            }
-            OpPoolEvent::RestoredOp { op_hash } => {
-                write!(
-                    f,
-                    "Restored op to pool after reorg.    Op hash: {:?}",
-                    op_hash
-                )
             }
             OpPoolEvent::MarkedSuspect { op_hash, trigger } => {
                 write!(
@@ -427,20 +395,94 @@ fn format_entity_status(name: &str, status: Option<&EntityStatus>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use rundler_types::pool::{OpRejection, OpRejectionKind};
-
     use super::*;
 
+    const VALID_UNTIL: u64 = 100;
+
+    fn code(reason: OpRemovalReason) -> Option<DropReasonCode> {
+        reason.drop_reason().map(|r| r.code)
+    }
+
     #[test]
-    fn rejected_reason_logged_on_one_line() {
-        let event = OpPoolEvent::RemovedOp {
-            op_hash: B256::ZERO,
-            reason: OpRemovalReason::Rejected {
-                rejection: OpRejection::new(OpRejectionKind::FailedInBundle, "line one\nline two"),
+    fn chain_enforced_removals_always_have_a_drop_reason() {
+        let expired = OpRemovalReason::Expired {
+            valid_until: Timestamp::new(VALID_UNTIL),
+        }
+        .drop_reason()
+        .unwrap();
+        assert_eq!(expired.code, DropReasonCode::Expired);
+        assert_eq!(expired.replaced_by, None);
+
+        let mined_hash = B256::repeat_byte(1);
+        let same_nonce = OpRemovalReason::SameNonceMined { mined_hash }
+            .drop_reason()
+            .unwrap();
+        assert_eq!(same_nonce.code, DropReasonCode::Replaced);
+        assert_eq!(same_nonce.replaced_by, Some(mined_hash));
+    }
+
+    /// An op that was in a sent bundle can still be mined by it, so the bundler does
+    /// not say it was dropped
+    #[test]
+    fn bundler_enforced_removals_have_a_drop_reason_unless_the_op_was_sent() {
+        let replaced_by = B256::repeat_byte(2);
+        let replaced = OpRemovalReason::Replaced {
+            replaced_by,
+            sent_in_bundle: false,
+        }
+        .drop_reason()
+        .unwrap();
+        assert_eq!(replaced.code, DropReasonCode::Replaced);
+        assert_eq!(replaced.replaced_by, Some(replaced_by));
+        assert_eq!(
+            code(OpRemovalReason::Replaced {
+                replaced_by,
+                sent_in_bundle: true,
+            }),
+            None
+        );
+
+        let valid_until = Timestamp::new(VALID_UNTIL);
+        assert_eq!(
+            code(OpRemovalReason::SponsorshipExpired {
+                valid_until,
+                sent_in_bundle: false,
+            }),
+            Some(DropReasonCode::SponsorshipExpired)
+        );
+        assert_eq!(
+            code(OpRemovalReason::SponsorshipExpired {
+                valid_until,
+                sent_in_bundle: true,
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn other_removals_have_no_drop_reason() {
+        let entity = Entity::paymaster(Address::ZERO);
+        for reason in [
+            OpRemovalReason::Requested,
+            OpRemovalReason::Mined {
+                block_number: 1,
+                block_hash: B256::ZERO,
+                tx_hash: B256::ZERO,
             },
-        };
-        let line = event.to_string();
-        assert!(!line.contains('\n'), "{line}");
-        assert!(line.contains(r"line one\nline two"), "{line}");
+            OpRemovalReason::ThrottledAndOld {
+                added_at_block_number: 1,
+                current_block_number: 2,
+            },
+            OpRemovalReason::EntityRemoved { entity },
+            OpRemovalReason::EntityThrottled { entity },
+            OpRemovalReason::ExceededMaxTimeInPool {
+                max_time_in_pool: Duration::from_secs(1),
+            },
+            OpRemovalReason::PoolSizeExceeded,
+            OpRemovalReason::TerminalRpcError,
+            OpRemovalReason::RepeatedNonTerminalRpcFailure,
+        ] {
+            assert_eq!(code(reason.clone()), None, "{reason:?}");
+        }
     }
 }

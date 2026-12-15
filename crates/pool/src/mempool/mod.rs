@@ -42,8 +42,8 @@ use rundler_types::{
     UserOperationVariant,
     chain::ChainSpec,
     pool::{
-        BundleOutcome, MempoolError, OpToRemove, PaymasterMetadata, PoolOperation,
-        PoolOperationStatus, Reputation, ReputationStatus, StakeStatus,
+        BundleOutcome, MempoolError, PaymasterMetadata, PoolOperation, PoolOperationStatus,
+        Reputation, ReputationStatus, StakeStatus,
     },
 };
 use tonic::async_trait;
@@ -71,9 +71,8 @@ pub(crate) trait Mempool: Send + Sync {
         perms: UserOperationPermissions,
     ) -> MempoolResult<B256>;
 
-    /// Removes a set of operations from the pool, recording each builder
-    /// rejection reason when there is one.
-    fn remove_operations(&self, ops: &[OpToRemove]);
+    /// Removes a set of operations from the pool.
+    fn remove_operations(&self, hashes: &[B256]);
 
     /// Removes an operation from the pool by its ID.
     fn remove_op_by_id(&self, id: &UserOperationId) -> MempoolResult<Option<B256>>;

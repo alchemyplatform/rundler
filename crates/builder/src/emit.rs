@@ -15,11 +15,8 @@ use std::{fmt::Display, sync::Arc};
 
 use alloy_primitives::{Address, B256, U256};
 use rundler_provider::TransactionRequest;
-use rundler_sim::{SimulationError, ViolationError};
-use rundler_types::{
-    GasFees, TIME_RANGE_BUFFER, Timestamp, ValidTimeRange,
-    pool::{OpRejection, OpRejectionKind, SimulationViolation},
-};
+use rundler_sim::SimulationError;
+use rundler_types::{GasFees, Timestamp, ValidTimeRange};
 use rundler_utils::strs;
 
 /// Builder event
@@ -238,83 +235,6 @@ pub enum OpRejectionReason {
     ReservoirModePostOp,
 }
 
-/// `InvalidTimeRange` (reported as expired) only when the valid time range has certainly
-/// ended. An operation that is not valid yet, or has too little time left, is still valid
-/// later or elsewhere, so it is reported as a plain rejection.
-fn kind_for_time_range(valid_until: Timestamp) -> OpRejectionKind {
-    if valid_until <= Timestamp::now() {
-        OpRejectionKind::InvalidTimeRange
-    } else {
-        OpRejectionKind::FailedRevalidation
-    }
-}
-
-impl OpRejectionReason {
-    /// Converts to the reason passed to the pool when the op is removed
-    pub(crate) fn to_op_rejection(&self) -> OpRejection {
-        match self {
-            OpRejectionReason::FailedRevalidation { error } => {
-                let kind = if let ViolationError::Violations(violations) = &error.violation_error
-                    && let [SimulationViolation::InvalidTimeRange(valid_until, _)] =
-                        violations.as_slice()
-                {
-                    kind_for_time_range(*valid_until)
-                } else {
-                    OpRejectionKind::FailedRevalidation
-                };
-                OpRejection::new(kind, simulation_error_message(error))
-            }
-            // `AA22`/`AA32` ("expired or not due") and v0.9's `AA27`/`AA37` do not say which
-            // side of the range failed, so they are not reported as expired
-            OpRejectionReason::FailedInBundle { message } => {
-                OpRejection::new(OpRejectionKind::FailedInBundle, message.as_str())
-            }
-            OpRejectionReason::ConditionNotMet(reason) => OpRejection::new(
-                OpRejectionKind::ConditionNotMet,
-                format!(
-                    "storage slot {:?} of {:?} is {:?}, expected {:?}",
-                    reason.slot, reason.address, reason.actual, reason.expected
-                ),
-            ),
-            OpRejectionReason::InvalidTimeRange { valid_range } => OpRejection::new(
-                kind_for_time_range(valid_range.valid_until),
-                format!(
-                    "outside the time window in which it can be bundled: valid after {} until {} \
-                     (unix seconds), and the bundler needs at least {} seconds of validity left",
-                    valid_range.valid_after.seconds_since_epoch(),
-                    valid_range.valid_until.seconds_since_epoch(),
-                    TIME_RANGE_BUFFER.as_secs()
-                ),
-            ),
-            OpRejectionReason::StaleEip7702Auth {
-                chain_nonce,
-                auth_nonce,
-            } => OpRejection::new(
-                OpRejectionKind::StaleEip7702Auth,
-                format!(
-                    "EIP-7702 authorization nonce {auth_nonce} does not match account nonce {chain_nonce}"
-                ),
-            ),
-            OpRejectionReason::ReservoirModePostOp => OpRejection::new(
-                OpRejectionKind::FailedRevalidation,
-                "the paymaster now returns a postOp context, which reservoir mode does not \
-                 support on this entry point version",
-            ),
-        }
-    }
-}
-
-fn simulation_error_message(error: &SimulationError) -> String {
-    match &error.violation_error {
-        ViolationError::Violations(violations) => violations
-            .iter()
-            .map(|v| v.to_string())
-            .collect::<Vec<_>>()
-            .join("; "),
-        ViolationError::Other(error) => error.to_string(),
-    }
-}
-
 /// Reason for a condition not being met
 #[derive(Clone, Debug)]
 pub struct ConditionNotMetReason {
@@ -430,95 +350,5 @@ impl Display for BuilderEvent {
                 )
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use rundler_types::ValidationRevert;
-
-    use super::*;
-
-    #[test]
-    fn revalidation_is_expired_only_when_the_time_range_has_ended() {
-        let ended = SimulationViolation::InvalidTimeRange(Timestamp::new(115), Timestamp::new(60));
-        let not_due = SimulationViolation::InvalidTimeRange(Timestamp::MAX, Timestamp::MAX);
-
-        for (violations, expected_kind) in [
-            (vec![ended.clone()], OpRejectionKind::InvalidTimeRange),
-            (vec![not_due], OpRejectionKind::FailedRevalidation),
-            (
-                vec![ended, SimulationViolation::InvalidSignature],
-                OpRejectionKind::FailedRevalidation,
-            ),
-        ] {
-            let reason = OpRejectionReason::FailedRevalidation {
-                error: SimulationError::from(ViolationError::Violations(violations)),
-            };
-            assert_eq!(reason.to_op_rejection().kind, expected_kind);
-        }
-    }
-
-    #[test]
-    fn time_range_filter_is_expired_only_when_the_time_range_has_ended() {
-        for (valid_range, expected_kind) in [
-            (
-                ValidTimeRange::new(Timestamp::MIN, Timestamp::new(115)),
-                OpRejectionKind::InvalidTimeRange,
-            ),
-            // not valid yet
-            (
-                ValidTimeRange::new(Timestamp::MAX, Timestamp::MAX),
-                OpRejectionKind::FailedRevalidation,
-            ),
-            // still valid, but with less time left than the bundler needs
-            (
-                ValidTimeRange::new(Timestamp::MIN, Timestamp::now() + Duration::from_secs(5)),
-                OpRejectionKind::FailedRevalidation,
-            ),
-        ] {
-            let reason = OpRejectionReason::InvalidTimeRange { valid_range };
-            assert_eq!(reason.to_op_rejection().kind, expected_kind);
-        }
-    }
-
-    #[test]
-    fn ambiguous_time_range_reverts_in_bundle_are_not_expired() {
-        for message in [
-            "AA22 expired or not due",
-            "AA32 paymaster expired or not due",
-            "AA27 outside valid block range",
-            "AA37 paymaster inval block range",
-        ] {
-            let rejection = OpRejectionReason::FailedInBundle {
-                message: Arc::new(message.to_string()),
-            }
-            .to_op_rejection();
-            assert_eq!(rejection.kind, OpRejectionKind::FailedInBundle);
-            assert_eq!(rejection.message, message);
-        }
-    }
-
-    #[test]
-    fn revalidation_rejection_keeps_entry_point_revert_text() {
-        let reason = OpRejectionReason::FailedRevalidation {
-            error: SimulationError {
-                violation_error: ViolationError::Violations(vec![
-                    SimulationViolation::ValidationRevert(ValidationRevert::EntryPoint(
-                        "AA21 didn't pay prefund".to_string(),
-                    )),
-                ]),
-                entity_infos: None,
-            },
-        };
-        let rejection = reason.to_op_rejection();
-        assert_eq!(rejection.kind, OpRejectionKind::FailedRevalidation);
-        assert!(
-            rejection.message.contains("AA21 didn't pay prefund"),
-            "{}",
-            rejection.message
-        );
     }
 }

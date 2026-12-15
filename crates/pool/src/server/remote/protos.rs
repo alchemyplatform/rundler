@@ -31,10 +31,9 @@ use rundler_types::{
     pool::{
         AddressUpdate as PoolAddressUpdate, BundleOutcome as RundlerBundleOutcome,
         DropReasonCode as RundlerDropReasonCode, DroppedOp as RundlerDroppedOp,
-        NewHead as PoolNewHead, OpRejection as RundlerOpRejection,
-        OpRejectionKind as RundlerOpRejectionKind, OpToRemove,
-        PaymasterMetadata as PoolPaymasterMetadata, PendingBundleInfo as RundlerPendingBundleInfo,
-        PoolOperation, PoolOperationStatus as RundlerPoolOperationStatus,
+        NewHead as PoolNewHead, PaymasterMetadata as PoolPaymasterMetadata,
+        PendingBundleInfo as RundlerPendingBundleInfo, PoolOperation,
+        PoolOperationStatus as RundlerPoolOperationStatus,
         PoolOperationSummary as RundlerPoolOperationSummary, PreconfInfo as RundlerPreconfInfo,
         Reputation as PoolReputation, ReputationStatus as PoolReputationStatus,
         StakeStatus as RundlerStakeStatus,
@@ -816,110 +815,25 @@ impl TryFrom<BundleOutcome> for RundlerBundleOutcome {
     }
 }
 
-impl From<RundlerOpRejectionKind> for OpRejectionKind {
-    fn from(kind: RundlerOpRejectionKind) -> Self {
-        match kind {
-            RundlerOpRejectionKind::FailedRevalidation => OpRejectionKind::FailedRevalidation,
-            RundlerOpRejectionKind::FailedInBundle => OpRejectionKind::FailedInBundle,
-            RundlerOpRejectionKind::ConditionNotMet => OpRejectionKind::ConditionNotMet,
-            RundlerOpRejectionKind::InvalidTimeRange => OpRejectionKind::InvalidTimeRange,
-            RundlerOpRejectionKind::StaleEip7702Auth => OpRejectionKind::StaleEip7702Auth,
-        }
-    }
-}
-
-impl TryFrom<OpRejectionKind> for RundlerOpRejectionKind {
-    type Error = ConversionError;
-
-    fn try_from(kind: OpRejectionKind) -> Result<Self, Self::Error> {
-        match kind {
-            OpRejectionKind::FailedRevalidation => Ok(RundlerOpRejectionKind::FailedRevalidation),
-            OpRejectionKind::FailedInBundle => Ok(RundlerOpRejectionKind::FailedInBundle),
-            OpRejectionKind::ConditionNotMet => Ok(RundlerOpRejectionKind::ConditionNotMet),
-            OpRejectionKind::InvalidTimeRange => Ok(RundlerOpRejectionKind::InvalidTimeRange),
-            OpRejectionKind::StaleEip7702Auth => Ok(RundlerOpRejectionKind::StaleEip7702Auth),
-            OpRejectionKind::Unspecified => Err(ConversionError::InvalidEnumValue(kind as i32)),
-        }
-    }
-}
-
-/// Splits ops into the `hashes` and `rejections` fields of `RemoveOpsRequest`
-pub(crate) fn split_ops_to_remove(ops: Vec<OpToRemove>) -> (Vec<Vec<u8>>, Vec<OpRejection>) {
-    let mut hashes = Vec::with_capacity(ops.len());
-    let mut rejections = vec![];
-    for op in ops {
-        hashes.push(op.hash.to_proto_bytes());
-        if let Some(rejection) = op.rejection {
-            rejections.push(OpRejection {
-                hash: op.hash.to_proto_bytes(),
-                kind: OpRejectionKind::from(rejection.kind) as i32,
-                message: rejection.message,
-            });
-        }
-    }
-    (hashes, rejections)
-}
-
-/// Joins the `hashes` and `rejections` fields of `RemoveOpsRequest`.
-///
-/// A rejection that cannot be read (for example an unknown kind from a newer
-/// builder) is skipped, so its op is removed as a plain request.
-pub(crate) fn join_ops_to_remove(
-    hashes: Vec<B256>,
-    rejections: Vec<OpRejection>,
-) -> Vec<OpToRemove> {
-    let mut by_hash = std::collections::HashMap::new();
-    for rejection in rejections {
-        let Ok(hash) = from_bytes::<B256>(&rejection.hash) else {
-            continue;
-        };
-        let Ok(kind) = OpRejectionKind::try_from(rejection.kind)
-            .map_err(|_| ())
-            .and_then(|k| RundlerOpRejectionKind::try_from(k).map_err(|_| ()))
-        else {
-            continue;
-        };
-        by_hash.insert(hash, RundlerOpRejection::new(kind, rejection.message));
-    }
-    hashes
-        .into_iter()
-        .map(|hash| OpToRemove {
-            hash,
-            rejection: by_hash.remove(&hash),
-        })
-        .collect()
-}
-
 impl From<RundlerDropReasonCode> for DropReasonCode {
     fn from(code: RundlerDropReasonCode) -> Self {
         match code {
             RundlerDropReasonCode::Replaced => DropReasonCode::Replaced,
             RundlerDropReasonCode::Expired => DropReasonCode::Expired,
-            RundlerDropReasonCode::Rejected => DropReasonCode::Rejected,
-            RundlerDropReasonCode::ConditionNotMet => DropReasonCode::ConditionNotMet,
-            RundlerDropReasonCode::StaleAuthorization => DropReasonCode::StaleAuthorization,
-            RundlerDropReasonCode::EntityThrottled => DropReasonCode::EntityThrottled,
-            RundlerDropReasonCode::PoolFull => DropReasonCode::PoolFull,
-            RundlerDropReasonCode::SubmissionFailed => DropReasonCode::SubmissionFailed,
-            RundlerDropReasonCode::Cancelled => DropReasonCode::Cancelled,
-            RundlerDropReasonCode::Other => DropReasonCode::Other,
+            RundlerDropReasonCode::SponsorshipExpired => DropReasonCode::SponsorshipExpired,
         }
     }
 }
 
-impl From<DropReasonCode> for RundlerDropReasonCode {
-    fn from(code: DropReasonCode) -> Self {
+impl TryFrom<DropReasonCode> for RundlerDropReasonCode {
+    type Error = ConversionError;
+
+    fn try_from(code: DropReasonCode) -> Result<Self, Self::Error> {
         match code {
-            DropReasonCode::Replaced => RundlerDropReasonCode::Replaced,
-            DropReasonCode::Expired => RundlerDropReasonCode::Expired,
-            DropReasonCode::Rejected => RundlerDropReasonCode::Rejected,
-            DropReasonCode::ConditionNotMet => RundlerDropReasonCode::ConditionNotMet,
-            DropReasonCode::StaleAuthorization => RundlerDropReasonCode::StaleAuthorization,
-            DropReasonCode::EntityThrottled => RundlerDropReasonCode::EntityThrottled,
-            DropReasonCode::PoolFull => RundlerDropReasonCode::PoolFull,
-            DropReasonCode::SubmissionFailed => RundlerDropReasonCode::SubmissionFailed,
-            DropReasonCode::Cancelled => RundlerDropReasonCode::Cancelled,
-            DropReasonCode::Other | DropReasonCode::Unspecified => RundlerDropReasonCode::Other,
+            DropReasonCode::Replaced => Ok(RundlerDropReasonCode::Replaced),
+            DropReasonCode::Expired => Ok(RundlerDropReasonCode::Expired),
+            DropReasonCode::SponsorshipExpired => Ok(RundlerDropReasonCode::SponsorshipExpired),
+            DropReasonCode::Unspecified => Err(ConversionError::InvalidEnumValue(code as i32)),
         }
     }
 }
@@ -941,10 +855,11 @@ impl TryFrom<DroppedOp> for RundlerDroppedOp {
     type Error = ConversionError;
 
     fn try_from(op: DroppedOp) -> Result<Self, Self::Error> {
-        // Unknown codes from a newer pool read as `Other`
+        // A code this version does not know, from a newer pool, fails here. The caller
+        // then gets no drop reason, rather than one under the wrong code.
         let code = DropReasonCode::try_from(op.code)
-            .map(RundlerDropReasonCode::from)
-            .unwrap_or(RundlerDropReasonCode::Other);
+            .map_err(|_| ConversionError::InvalidEnumValue(op.code))?
+            .try_into()?;
         Ok(RundlerDroppedOp {
             code,
             message: op.message,
@@ -1066,51 +981,6 @@ mod tests {
     };
 
     #[test]
-    fn ops_to_remove_round_trip() {
-        use rundler_types::pool::{OpRejection, OpRejectionKind, OpToRemove};
-
-        let rejected = OpToRemove::rejected(
-            B256::repeat_byte(1),
-            OpRejection::new(
-                OpRejectionKind::FailedInBundle,
-                "AA25 invalid account nonce",
-            ),
-        );
-        let plain = OpToRemove::from(B256::repeat_byte(2));
-        let (hashes, rejections) =
-            super::split_ops_to_remove(vec![rejected.clone(), plain.clone()]);
-        assert_eq!(hashes.len(), 2);
-        assert_eq!(rejections.len(), 1);
-
-        let hashes = hashes.iter().map(|h| B256::from_slice(h)).collect();
-        assert_eq!(
-            super::join_ops_to_remove(hashes, rejections),
-            vec![rejected, plain]
-        );
-    }
-
-    /// A request from a builder that predates rejection reasons removes ops as plain requests
-    #[test]
-    fn ops_to_remove_without_rejections() {
-        let hashes = vec![B256::repeat_byte(1)];
-        let ops = super::join_ops_to_remove(hashes, vec![]);
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].rejection, None);
-    }
-
-    #[test]
-    fn ops_to_remove_skips_unknown_rejection_kind() {
-        let hash = B256::repeat_byte(1);
-        let rejections = vec![super::OpRejection {
-            hash: hash.to_vec(),
-            kind: 999,
-            message: "from a newer builder".to_string(),
-        }];
-        let ops = super::join_ops_to_remove(vec![hash], rejections);
-        assert_eq!(ops[0].rejection, None);
-    }
-
-    #[test]
     fn dropped_op_round_trip_and_unknown_code() {
         use rundler_types::pool::{DropReasonCode, DroppedOp};
 
@@ -1126,10 +996,7 @@ mod tests {
         assert_eq!(DroppedOp::try_from(proto.clone()).unwrap(), op);
 
         let unknown = super::DroppedOp { code: 999, ..proto };
-        assert_eq!(
-            DroppedOp::try_from(unknown).unwrap().code,
-            DropReasonCode::Other
-        );
+        assert!(DroppedOp::try_from(unknown).is_err());
     }
 
     /// `R` survives the trip to a remote builder: a reservoir-mode op stays one.
