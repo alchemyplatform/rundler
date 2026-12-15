@@ -11,6 +11,7 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
+use alloy_json_rpc::RpcError;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U64, U256};
 use alloy_provider::{ext::DebugApi, network::TransactionBuilder};
 use alloy_rpc_types_eth::{
@@ -22,6 +23,8 @@ use alloy_rpc_types_trace::geth::{
 };
 use alloy_serde::WithOtherFields;
 use anyhow::Context;
+use metrics::Counter;
+use metrics_derive::Metrics;
 use rundler_contracts::utils::{
     GetBalances::{self, GetBalancesInstance},
     GetCodeHashes::{self, GetCodeHashesInstance},
@@ -29,8 +32,9 @@ use rundler_contracts::utils::{
     StorageLoader,
 };
 use rundler_types::ExpectedStorage;
-use serde_json::json;
-use tracing::instrument;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{debug, instrument};
 
 use crate::{
     AlloyProvider, Block, EvmCall, EvmProvider, ProviderResult, RpcRecv, RpcSend,
@@ -136,7 +140,16 @@ where
 
     #[instrument(skip(self))]
     async fn get_full_block(&self, block_id: BlockId) -> ProviderResult<Option<Block>> {
-        Ok(self.inner.get_block(block_id).full().await?)
+        // Match before converting to `ProviderError`, which cuts the response text short.
+        match self.inner.get_block(block_id).full().await {
+            Err(RpcError::DeserError { err, text }) => {
+                match decode_block_skipping_undecodable_txs(&text) {
+                    Some(block) => Ok(Some(block)),
+                    None => Err(RpcError::DeserError { err, text }.into()),
+                }
+            }
+            res => Ok(res?),
+        }
     }
 
     #[instrument(skip_all)]
@@ -391,8 +404,177 @@ where
     }
 }
 
+/// Decodes a full block from the text of a block that failed to decode, leaving out the
+/// transactions that don't decode on their own.
+///
+/// A node can return a transaction that alloy can't decode even as an unknown type, such as
+/// an OP Stack post-exec (`0x7D`) transaction without a `from` field. One such transaction
+/// otherwise fails the whole block.
+///
+/// Returns `None` if every transaction decodes, or if the block still doesn't decode without
+/// the ones that don't.
+fn decode_block_skipping_undecodable_txs(text: &str) -> Option<Block> {
+    let mut block: Value = serde_json::from_str(text).ok()?;
+    let txs = block.get_mut("transactions")?.as_array_mut()?;
+
+    let mut skipped = 0;
+    txs.retain(|tx| match Transaction::deserialize(tx) {
+        Ok(_) => true,
+        Err(err) => {
+            let field = |name| tx.get(name).and_then(Value::as_str).unwrap_or("unknown");
+            debug!(
+                "Skipping transaction {} of type {} that failed to decode: {err}",
+                field("hash"),
+                field("type"),
+            );
+            skipped += 1;
+            false
+        }
+    });
+    if skipped == 0 {
+        return None;
+    }
+
+    let block = serde_json::from_value(block).ok()?;
+    EvmProviderMetrics::default()
+        .skipped_undecodable_block_txs
+        .increment(skipped);
+    Some(block)
+}
+
+#[derive(Metrics)]
+#[metrics(scope = "provider_evm")]
+struct EvmProviderMetrics {
+    #[metric(describe = "the count of block transactions left out because they failed to decode.")]
+    skipped_undecodable_block_txs: Counter,
+}
+
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::b256;
+    use alloy_provider::{ProviderBuilder, network::AnyNetwork};
+    use alloy_transport::mock::Asserter;
+
+    use super::*;
+    use crate::ProviderError;
+
+    /// Unichain Sepolia block 0x433aea7 as the public RPC returns it. Its last transaction is a
+    /// post-exec (`0x7D`) transaction.
+    const POST_EXEC_BLOCK: &str = include_str!("testdata/unichain_sepolia/block_0x433aea7.json");
+    const POST_EXEC_TX_HASH: B256 =
+        b256!("0x2b4f4ab7abac5ac011ed867c9946cbfd158f86b7689ad34162ce0543efe5e2f7");
+
+    fn post_exec_block() -> Value {
+        serde_json::from_str(POST_EXEC_BLOCK).unwrap()
+    }
+
+    fn remove_post_exec_tx_sender(block: &mut Value) {
+        let txs = block["transactions"].as_array_mut().unwrap();
+        txs.last_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("from");
+    }
+
+    fn provider_returning(block: &Value) -> AlloyEvmProvider<impl AlloyProvider + use<>> {
+        let asserter = Asserter::new();
+        asserter.push_success(block);
+        AlloyEvmProvider::new(
+            ProviderBuilder::new()
+                .network::<AnyNetwork>()
+                .connect_mocked_client(asserter),
+        )
+    }
+
+    fn tx_hashes(block: &Block) -> Vec<B256> {
+        block.transactions.hashes().collect()
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_keeps_post_exec_tx_that_decodes() {
+        let provider = provider_returning(&post_exec_block());
+
+        let block = provider
+            .get_full_block(BlockId::latest())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block.transactions.len(), 4);
+        assert_eq!(tx_hashes(&block).last(), Some(&POST_EXEC_TX_HASH));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_skips_tx_that_fails_to_decode() {
+        let mut response = post_exec_block();
+        remove_post_exec_tx_sender(&mut response);
+        let provider = provider_returning(&response);
+
+        let block = provider
+            .get_full_block(BlockId::hash(b256!(
+                "0x224975767739867795833342a501cb8555993f8f5d9053b76b075ad8f2d0b113"
+            )))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block.header.number, 0x433aea7);
+        assert_eq!(block.transactions.len(), 3);
+        assert!(!tx_hashes(&block).contains(&POST_EXEC_TX_HASH));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_skips_tx_that_fails_to_decode_in_pending_block() {
+        let mut response = post_exec_block();
+        remove_post_exec_tx_sender(&mut response);
+        let provider = provider_returning(&response);
+
+        let block = provider
+            .get_full_block(BlockId::pending())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block.transactions.len(), 3);
+        assert!(!tx_hashes(&block).contains(&POST_EXEC_TX_HASH));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_header_fails_to_decode() {
+        let mut response = post_exec_block();
+        response["number"] = json!("not a number");
+        let provider = provider_returning(&response);
+
+        let err = provider
+            .get_full_block(BlockId::latest())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            ProviderError::RPC(RpcError::DeserError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_block_fails_to_decode_after_skipping() {
+        let mut response = post_exec_block();
+        remove_post_exec_tx_sender(&mut response);
+        response["number"] = json!("not a number");
+        let provider = provider_returning(&response);
+
+        let err = provider
+            .get_full_block(BlockId::latest())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            ProviderError::RPC(RpcError::DeserError { .. })
+        ));
+    }
+
     // TODO: on_anvil() only works if the network is Ethereum, but we need AnyNetwork
 
     // use alloy_provider::{network::AnyNetwork, ProviderBuilder};
