@@ -26,27 +26,11 @@ pub enum OpRejectionKind {
     FailedInBundle,
     /// Operation's storage slot condition was not met
     ConditionNotMet,
-    /// Current time is outside of the operation's valid time range
+    /// Operation's valid time range has ended. Not used for an operation that is not
+    /// valid yet, or when it is unknown which side of the range failed.
     InvalidTimeRange,
     /// Operation's EIP-7702 authorization has a stale nonce
     StaleEip7702Auth,
-}
-
-impl OpRejectionKind {
-    /// Kind for an operation that failed in a bundle with the given entry point revert
-    /// message. `AA22`/`AA32` (account/paymaster expired or not due) and, on v0.9,
-    /// `AA27`/`AA37` (outside the valid block range) are validity window failures rather
-    /// than reverts.
-    pub fn for_entry_point_revert(message: &str) -> Self {
-        if ["AA22", "AA27", "AA32", "AA37"]
-            .iter()
-            .any(|code| message.starts_with(code))
-        {
-            OpRejectionKind::InvalidTimeRange
-        } else {
-            OpRejectionKind::FailedInBundle
-        }
-    }
 }
 
 /// Why a bundle builder rejected an operation
@@ -159,30 +143,6 @@ pub struct DroppedOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn time_range_reverts_are_invalid_time_range() {
-        assert_eq!(
-            OpRejectionKind::for_entry_point_revert("AA22 expired or not due"),
-            OpRejectionKind::InvalidTimeRange
-        );
-        assert_eq!(
-            OpRejectionKind::for_entry_point_revert("AA32 paymaster expired or not due"),
-            OpRejectionKind::InvalidTimeRange
-        );
-        assert_eq!(
-            OpRejectionKind::for_entry_point_revert("AA27 outside valid block range"),
-            OpRejectionKind::InvalidTimeRange
-        );
-        assert_eq!(
-            OpRejectionKind::for_entry_point_revert("AA37 paymaster inval block range"),
-            OpRejectionKind::InvalidTimeRange
-        );
-        assert_eq!(
-            OpRejectionKind::for_entry_point_revert("AA21 didn't pay prefund"),
-            OpRejectionKind::FailedInBundle
-        );
-    }
 
     #[test]
     fn rejection_message_truncated_on_char_boundary() {

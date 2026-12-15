@@ -238,24 +238,37 @@ pub enum OpRejectionReason {
     ReservoirModePostOp,
 }
 
+/// `InvalidTimeRange` (reported as expired) only when the valid time range has certainly
+/// ended. An operation that is not valid yet, or has too little time left, is still valid
+/// later or elsewhere, so it is reported as a plain rejection.
+fn kind_for_time_range(valid_until: Timestamp) -> OpRejectionKind {
+    if valid_until <= Timestamp::now() {
+        OpRejectionKind::InvalidTimeRange
+    } else {
+        OpRejectionKind::FailedRevalidation
+    }
+}
+
 impl OpRejectionReason {
     /// Converts to the reason passed to the pool when the op is removed
     pub(crate) fn to_op_rejection(&self) -> OpRejection {
         match self {
             OpRejectionReason::FailedRevalidation { error } => {
                 let kind = if let ViolationError::Violations(violations) = &error.violation_error
-                    && let [SimulationViolation::InvalidTimeRange(..)] = violations.as_slice()
+                    && let [SimulationViolation::InvalidTimeRange(valid_until, _)] =
+                        violations.as_slice()
                 {
-                    OpRejectionKind::InvalidTimeRange
+                    kind_for_time_range(*valid_until)
                 } else {
                     OpRejectionKind::FailedRevalidation
                 };
                 OpRejection::new(kind, simulation_error_message(error))
             }
-            OpRejectionReason::FailedInBundle { message } => OpRejection::new(
-                OpRejectionKind::for_entry_point_revert(message),
-                message.as_str(),
-            ),
+            // `AA22`/`AA32` ("expired or not due") and v0.9's `AA27`/`AA37` do not say which
+            // side of the range failed, so they are not reported as expired
+            OpRejectionReason::FailedInBundle { message } => {
+                OpRejection::new(OpRejectionKind::FailedInBundle, message.as_str())
+            }
             OpRejectionReason::ConditionNotMet(reason) => OpRejection::new(
                 OpRejectionKind::ConditionNotMet,
                 format!(
@@ -264,7 +277,7 @@ impl OpRejectionReason {
                 ),
             ),
             OpRejectionReason::InvalidTimeRange { valid_range } => OpRejection::new(
-                OpRejectionKind::InvalidTimeRange,
+                kind_for_time_range(valid_range.valid_until),
                 format!(
                     "outside the time window in which it can be bundled: valid after {} until {} \
                      (unix seconds), and the bundler needs at least {} seconds of validity left",
@@ -422,22 +435,22 @@ impl Display for BuilderEvent {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rundler_types::ValidationRevert;
 
     use super::*;
 
     #[test]
-    fn revalidation_expiry_requires_a_time_range_violation_only() {
-        let invalid_time_range =
-            SimulationViolation::InvalidTimeRange(Timestamp::new(115), Timestamp::new(60));
+    fn revalidation_is_expired_only_when_the_time_range_has_ended() {
+        let ended = SimulationViolation::InvalidTimeRange(Timestamp::new(115), Timestamp::new(60));
+        let not_due = SimulationViolation::InvalidTimeRange(Timestamp::MAX, Timestamp::MAX);
 
         for (violations, expected_kind) in [
+            (vec![ended.clone()], OpRejectionKind::InvalidTimeRange),
+            (vec![not_due], OpRejectionKind::FailedRevalidation),
             (
-                vec![invalid_time_range.clone()],
-                OpRejectionKind::InvalidTimeRange,
-            ),
-            (
-                vec![invalid_time_range, SimulationViolation::InvalidSignature],
+                vec![ended, SimulationViolation::InvalidSignature],
                 OpRejectionKind::FailedRevalidation,
             ),
         ] {
@@ -449,13 +462,43 @@ mod tests {
     }
 
     #[test]
-    fn time_range_revert_in_bundle_is_invalid_time_range() {
-        let rejection = OpRejectionReason::FailedInBundle {
-            message: Arc::new("AA22 expired or not due".to_string()),
+    fn time_range_filter_is_expired_only_when_the_time_range_has_ended() {
+        for (valid_range, expected_kind) in [
+            (
+                ValidTimeRange::new(Timestamp::MIN, Timestamp::new(115)),
+                OpRejectionKind::InvalidTimeRange,
+            ),
+            // not valid yet
+            (
+                ValidTimeRange::new(Timestamp::MAX, Timestamp::MAX),
+                OpRejectionKind::FailedRevalidation,
+            ),
+            // still valid, but with less time left than the bundler needs
+            (
+                ValidTimeRange::new(Timestamp::MIN, Timestamp::now() + Duration::from_secs(5)),
+                OpRejectionKind::FailedRevalidation,
+            ),
+        ] {
+            let reason = OpRejectionReason::InvalidTimeRange { valid_range };
+            assert_eq!(reason.to_op_rejection().kind, expected_kind);
         }
-        .to_op_rejection();
-        assert_eq!(rejection.kind, OpRejectionKind::InvalidTimeRange);
-        assert_eq!(rejection.message, "AA22 expired or not due");
+    }
+
+    #[test]
+    fn ambiguous_time_range_reverts_in_bundle_are_not_expired() {
+        for message in [
+            "AA22 expired or not due",
+            "AA32 paymaster expired or not due",
+            "AA27 outside valid block range",
+            "AA37 paymaster inval block range",
+        ] {
+            let rejection = OpRejectionReason::FailedInBundle {
+                message: Arc::new(message.to_string()),
+            }
+            .to_op_rejection();
+            assert_eq!(rejection.kind, OpRejectionKind::FailedInBundle);
+            assert_eq!(rejection.message, message);
+        }
     }
 
     #[test]
