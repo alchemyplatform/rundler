@@ -17,7 +17,13 @@
 //! reads pool events and queues writes for a background writer, and reads are
 //! bounded by a short timeout.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
@@ -66,6 +72,21 @@ pub fn new_drop_store(ttl: Duration) -> anyhow::Result<Arc<dyn DropStore>> {
     )))
 }
 
+/// Unix time at or before which records are not served. Set by the recorder when it
+/// loses an event or a delete, see [`DropRecorder`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NotBefore(Arc<AtomicU64>);
+
+impl NotBefore {
+    pub(crate) fn set(&self, unix_secs: u64) {
+        self.0.fetch_max(unix_secs, Ordering::Relaxed);
+    }
+
+    fn allows(&self, op: &DroppedOp) -> bool {
+        op.dropped_at > self.0.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Metrics, Clone)]
 #[metrics(scope = "op_pool_drop_store")]
 struct DropStoreReadMetrics {
@@ -75,6 +96,10 @@ struct DropStoreReadMetrics {
     read_misses: Counter,
     #[metric(describe = "the number of drop store reads that failed or timed out.")]
     read_errors: Counter,
+    #[metric(
+        describe = "the number of drop store reads that found a record from before an invalidation."
+    )]
+    read_invalidated: Counter,
 }
 
 /// Reads from a drop store with a timeout, treating failures as a miss
@@ -82,6 +107,7 @@ struct DropStoreReadMetrics {
 pub(crate) struct DropStoreReader {
     store: Arc<dyn DropStore>,
     timeout: Duration,
+    not_before: NotBefore,
     metrics: DropStoreReadMetrics,
 }
 
@@ -98,17 +124,26 @@ impl DropStoreReader {
         Self {
             store,
             timeout,
+            not_before: NotBefore::default(),
             metrics: DropStoreReadMetrics::default(),
         }
+    }
+
+    pub(crate) fn not_before(&self) -> &NotBefore {
+        &self.not_before
     }
 
     pub(crate) fn store(&self) -> &Arc<dyn DropStore> {
         &self.store
     }
 
-    /// Returns `None` on a miss, an error, or a timeout
+    /// Returns `None` on a miss, an invalidated record, an error, or a timeout
     pub(crate) async fn get(&self, hash: B256) -> Option<DroppedOp> {
         match tokio::time::timeout(self.timeout, self.store.get(hash)).await {
+            Ok(Ok(Some(op))) if !self.not_before.allows(&op) => {
+                self.metrics.read_invalidated.increment(1);
+                None
+            }
             Ok(Ok(Some(op))) => {
                 self.metrics.read_hits.increment(1);
                 Some(op)
