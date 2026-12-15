@@ -478,6 +478,7 @@ mod tests {
     static BLOCK_TIMESTAMP: LazyLock<Timestamp> = LazyLock::new(|| Timestamp::new(1_000));
     // `block.timestamp > validUntil` is what the entry point refuses
     static ENDED: LazyLock<Timestamp> = LazyLock::new(|| Timestamp::new(999));
+    // Long past by the wall clock, but not behind the chain, so not expired
     static NOT_ENDED: LazyLock<Timestamp> = LazyLock::new(|| Timestamp::new(1_000));
 
     #[test]
