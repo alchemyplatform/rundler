@@ -242,6 +242,7 @@ List of command line options for configuring the Pool.
   - env: _POOL_DROP_STORE_REDIS_URI_
 - `--pool.drop_store_redis_cluster`: Connect to `--pool.drop_store_redis_uri` as a Redis cluster, for example through a cluster configuration endpoint. Must be set for a cluster-mode endpoint. (default: `false`)
   - env: _POOL_DROP_STORE_REDIS_CLUSTER_
+  - One Redis key space per chain must be used by one pool only; several rundler instances must not share it.
   - The Redis store is best effort. In these rare cases records are not written or read until rundler restarts, and `rundler_getUserOperationStatus` returns no `dropReason`:
     - Single node: the server rejects the password (even once it is fixed).
     - Single node: the connection stays open but the server never replies.

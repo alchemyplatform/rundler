@@ -35,6 +35,10 @@ pub(crate) const DROP_STORE_WRITE_QUEUE_CAPACITY: usize = 10_000;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How often the writer retries deletes that failed, and how many per round
+const DELETE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const DELETE_RETRY_BATCH: usize = 100;
+
 /// Enough for the gap between the recorder seeing a block and the pool events that
 /// raced with it
 const RECENTLY_MINED_CAPACITY: usize = 20_000;
@@ -141,7 +145,12 @@ impl DropRecorder {
         chain_updates: broadcast::Receiver<Arc<ChainUpdate>>,
     ) {
         let (tx, rx) = mpsc::channel(self.queue_capacity);
-        let writer = Self::write_loop(self.store.clone(), rx, self.metrics.clone());
+        let writer = Self::write_loop(
+            self.store.clone(),
+            rx,
+            self.not_before.clone(),
+            self.metrics.clone(),
+        );
 
         let listener = async move {
             let mut chain_updates = Some(chain_updates);
@@ -252,34 +261,87 @@ impl DropRecorder {
         }
     }
 
+    /// Writes queued commands one at a time. A hash is withheld from readers
+    /// while its delete is pending, and failed deletes are retried in the
+    /// background, so a record that should have been deleted is never served.
     async fn write_loop(
         store: Arc<dyn DropStore>,
         mut rx: mpsc::Receiver<WriteCmd>,
+        not_before: NotBefore,
         metrics: DropRecorderMetrics,
     ) {
-        while let Some(cmd) = rx.recv().await {
-            let (result, success_counter) = match cmd {
-                WriteCmd::Record(hash, op) => (
-                    tokio::time::timeout(WRITE_TIMEOUT, store.record(hash, op)).await,
-                    &metrics.records_written,
-                ),
-                WriteCmd::Delete(hash) => (
-                    tokio::time::timeout(WRITE_TIMEOUT, store.delete(hash)).await,
-                    &metrics.delete_commands,
-                ),
-            };
-            match result {
-                Ok(Ok(())) => success_counter.increment(1),
-                Ok(Err(error)) => {
-                    metrics.write_errors.increment(1);
-                    tracing::debug!("drop store write failed: {error:?}");
+        let mut last_stamp = 0;
+        let mut retry = tokio::time::interval(DELETE_RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let cmd = tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+                _ = retry.tick() => {
+                    for hash in not_before.withheld(DELETE_RETRY_BATCH) {
+                        if !Self::delete(&*store, hash, &not_before, &metrics).await {
+                            break;
+                        }
+                    }
+                    continue;
                 }
-                Err(_) => {
-                    metrics.write_errors.increment(1);
-                    tracing::debug!("drop store write timed out");
+            };
+            match cmd {
+                WriteCmd::Record(hash, op) => {
+                    last_stamp = last_stamp.max(op.dropped_at);
+                    match tokio::time::timeout(WRITE_TIMEOUT, store.record(hash, op)).await {
+                        Ok(Ok(())) => {
+                            metrics.records_written.increment(1);
+                            // the new record replaces the one a pending delete was for
+                            not_before.release(hash);
+                        }
+                        Ok(Err(error)) => Self::write_failed(&metrics, &error),
+                        Err(_) => Self::write_failed(&metrics, &"timed out"),
+                    }
+                }
+                WriteCmd::Delete(hash) => {
+                    if !not_before.withhold(hash) {
+                        // too many pending deletes: stop serving every earlier record instead
+                        not_before.set(last_stamp.max(unix_now()));
+                        not_before.clear_withheld();
+                        metrics.invalidations.increment(1);
+                        not_before.withhold(hash);
+                    }
+                    Self::delete(&*store, hash, &not_before, &metrics).await;
                 }
             }
         }
+    }
+
+    /// Deletes the record for a withheld hash, releasing it on success
+    async fn delete(
+        store: &dyn DropStore,
+        hash: B256,
+        not_before: &NotBefore,
+        metrics: &DropRecorderMetrics,
+    ) -> bool {
+        match tokio::time::timeout(WRITE_TIMEOUT, store.delete(hash)).await {
+            Ok(Ok(())) => {
+                metrics.delete_commands.increment(1);
+                not_before.release(hash);
+                true
+            }
+            Ok(Err(error)) => {
+                Self::write_failed(metrics, &error);
+                false
+            }
+            Err(_) => {
+                Self::write_failed(metrics, &"timed out");
+                false
+            }
+        }
+    }
+
+    fn write_failed(metrics: &DropRecorderMetrics, error: &dyn std::fmt::Debug) {
+        metrics.write_errors.increment(1);
+        tracing::debug!("drop store write failed: {error:?}");
     }
 }
 
@@ -312,7 +374,7 @@ mod tests {
     use super::*;
     use crate::{
         chain::MinedOp,
-        drop_store::{DropStoreReader, InMemoryDropStore},
+        drop_store::{DropStoreReader, InMemoryDropStore, MAX_WITHHELD},
         emit::{EntitySummary, OpRemovalReason},
         mempool::OperationOrigin,
     };
@@ -374,7 +436,13 @@ mod tests {
             tx.try_send(cmd).unwrap();
         }
         drop(tx);
-        DropRecorder::write_loop(store.clone(), rx, DropRecorderMetrics::default()).await;
+        DropRecorder::write_loop(
+            store.clone(),
+            rx,
+            NotBefore::default(),
+            DropRecorderMetrics::default(),
+        )
+        .await;
     }
 
     fn removed(op_hash: B256, reason: OpRemovalReason) -> WithEntryPoint<OpPoolEvent> {
@@ -669,5 +737,131 @@ mod tests {
         drop(events_tx);
         handle.await.unwrap();
         drop(chain_tx);
+    }
+
+    /// In-memory store whose deletes fail while `fail_deletes` is set
+    struct FlakyStore {
+        inner: InMemoryDropStore,
+        fail_deletes: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl DropStore for FlakyStore {
+        async fn record(&self, hash: B256, op: DroppedOp) -> anyhow::Result<()> {
+            self.inner.record(hash, op).await
+        }
+        async fn get(&self, hash: B256) -> anyhow::Result<Option<DroppedOp>> {
+            self.inner.get(hash).await
+        }
+        async fn delete(&self, hash: B256) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_deletes.load(Ordering::Relaxed), "down");
+            self.inner.delete(hash).await
+        }
+    }
+
+    /// A recorder and a reader on a store whose deletes are failing, and a sender
+    /// for the writer, which runs in the background
+    fn flaky_writer() -> (
+        DropRecorder,
+        DropStoreReader,
+        Arc<FlakyStore>,
+        mpsc::Sender<WriteCmd>,
+    ) {
+        let store = Arc::new(FlakyStore {
+            inner: InMemoryDropStore::new(Duration::from_secs(600), 100),
+            fail_deletes: true.into(),
+        });
+        let reader = DropStoreReader::new(store.clone(), Duration::from_secs(1));
+        let recorder = DropRecorder::new(store.clone(), reader.not_before().clone(), 100);
+        let (tx, rx) = mpsc::channel(100);
+        tokio::spawn(DropRecorder::write_loop(
+            store.clone(),
+            rx,
+            reader.not_before().clone(),
+            DropRecorderMetrics::default(),
+        ));
+        (recorder, reader, store, tx)
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    #[tokio::test]
+    async fn failed_delete_withholds_record_until_retry_succeeds() {
+        let (mut recorder, reader, store, tx) = flaky_writer();
+        let hash = B256::repeat_byte(1);
+        tx.send(recorder.handle_event(rejected(hash)).unwrap())
+            .await
+            .unwrap();
+        settle().await;
+        assert!(reader.get(hash).await.is_some());
+
+        // re-added, but the delete fails: the old record must not be served
+        tx.send(recorder.handle_event(received(hash)).unwrap())
+            .await
+            .unwrap();
+        settle().await;
+        assert!(store.inner.get(hash).await.unwrap().is_some());
+        assert_eq!(reader.get(hash).await, None);
+
+        // retried after the store recovers
+        store.fail_deletes.store(false, Ordering::Relaxed);
+        tokio::time::sleep(DELETE_RETRY_INTERVAL * 2).await;
+        assert_eq!(store.inner.get(hash).await.unwrap(), None);
+        assert!(reader.not_before().withheld(10).is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_record_after_failed_delete_is_served() {
+        let (mut recorder, reader, _store, tx) = flaky_writer();
+        let hash = B256::repeat_byte(1);
+        tx.send(recorder.handle_event(rejected(hash)).unwrap())
+            .await
+            .unwrap();
+        tx.send(recorder.handle_event(received(hash)).unwrap())
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(reader.get(hash).await, None);
+
+        // dropped again: the new record replaces the stale one
+        tx.send(
+            recorder
+                .handle_event(removed(hash, OpRemovalReason::PoolSizeExceeded))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        settle().await;
+        assert_eq!(
+            reader.get(hash).await.unwrap().code,
+            DropReasonCode::PoolFull
+        );
+    }
+
+    #[tokio::test]
+    async fn too_many_failed_deletes_invalidate_earlier_records() {
+        let (mut recorder, reader, _store, tx) = flaky_writer();
+        let earlier = B256::repeat_byte(1);
+        tx.send(recorder.handle_event(rejected(earlier)).unwrap())
+            .await
+            .unwrap();
+        settle().await;
+        for i in 0..MAX_WITHHELD {
+            assert!(
+                reader
+                    .not_before()
+                    .withhold(B256::from(U256::from(i + 1000)))
+            );
+        }
+        assert!(reader.get(earlier).await.is_some());
+
+        tx.send(WriteCmd::Delete(B256::repeat_byte(2)))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(reader.get(earlier).await, None);
+        assert_eq!(reader.not_before().withheld(MAX_WITHHELD).len(), 1);
     }
 }

@@ -18,6 +18,7 @@
 //! bounded by a short timeout.
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,6 +30,7 @@ use alloy_primitives::B256;
 use async_trait::async_trait;
 use metrics::Counter;
 use metrics_derive::Metrics;
+use parking_lot::Mutex;
 use rundler_types::pool::DroppedOp;
 
 mod memory;
@@ -98,18 +100,46 @@ fn validate_ttl(ttl: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Unix time at or before which records are not served. Set by the recorder when it
-/// loses an event or a delete, see [`DropRecorder`].
+/// Maximum number of hashes withheld while their delete is pending
+pub(crate) const MAX_WITHHELD: usize = 10_000;
+
+/// Records that are not served: those made at or before a unix time, set by the
+/// recorder when it loses an event or a delete, and those whose delete has not
+/// succeeded yet. See [`DropRecorder`].
 #[derive(Clone, Debug, Default)]
-pub(crate) struct NotBefore(Arc<AtomicU64>);
+pub(crate) struct NotBefore(Arc<AtomicU64>, Arc<Mutex<HashSet<B256>>>);
 
 impl NotBefore {
     pub(crate) fn set(&self, unix_secs: u64) {
         self.0.fetch_max(unix_secs, Ordering::Relaxed);
     }
 
-    fn allows(&self, op: &DroppedOp) -> bool {
-        op.dropped_at > self.0.load(Ordering::Relaxed)
+    /// Withholds `hash` until [`Self::release`]. Returns false, withholding
+    /// nothing, when [`MAX_WITHHELD`] hashes are already withheld.
+    pub(crate) fn withhold(&self, hash: B256) -> bool {
+        let mut withheld = self.1.lock();
+        if withheld.len() >= MAX_WITHHELD && !withheld.contains(&hash) {
+            return false;
+        }
+        withheld.insert(hash);
+        true
+    }
+
+    pub(crate) fn release(&self, hash: B256) {
+        self.1.lock().remove(&hash);
+    }
+
+    pub(crate) fn clear_withheld(&self) {
+        self.1.lock().clear();
+    }
+
+    /// Up to `max` withheld hashes
+    pub(crate) fn withheld(&self, max: usize) -> Vec<B256> {
+        self.1.lock().iter().take(max).copied().collect()
+    }
+
+    fn allows(&self, hash: B256, op: &DroppedOp) -> bool {
+        op.dropped_at > self.0.load(Ordering::Relaxed) && !self.1.lock().contains(&hash)
     }
 }
 
@@ -166,7 +196,7 @@ impl DropStoreReader {
     /// Returns `None` on a miss, an invalidated record, an error, or a timeout
     pub(crate) async fn get(&self, hash: B256) -> Option<DroppedOp> {
         match tokio::time::timeout(self.timeout, self.store.get(hash)).await {
-            Ok(Ok(Some(op))) if !self.not_before.allows(&op) => {
+            Ok(Ok(Some(op))) if !self.not_before.allows(hash, &op) => {
                 self.metrics.read_invalidated.increment(1);
                 None
             }

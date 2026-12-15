@@ -43,6 +43,7 @@ const CLUSTER_RETRIES: u32 = 1;
 /// - single node: the connection stays open but the server never replies
 /// - cluster: every known node is replaced during a slot refresh
 ///
+/// One key space per chain must be used by one pool only.
 /// Keys are `rundler:<chain_id>:dropped:<uo_hash>`, written with `SET ... EX <ttl>`.
 pub struct RedisDropStore {
     conn: Connection,
