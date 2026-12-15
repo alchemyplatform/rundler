@@ -109,6 +109,16 @@ impl RedisDropStore {
     }
 }
 
+/// A record that does not parse, for example one with a code this version does
+/// not know, is treated as no record
+fn parse_record(hash: B256, value: &str) -> Option<DroppedOp> {
+    serde_json::from_str(value)
+        .inspect_err(|error| {
+            tracing::debug!("ignoring unreadable drop record for {hash:?}: {error}")
+        })
+        .ok()
+}
+
 fn tcp_settings() -> TcpSettings {
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
@@ -139,9 +149,7 @@ impl DropStore for RedisDropStore {
 
     async fn get(&self, hash: B256) -> anyhow::Result<Option<DroppedOp>> {
         let value: Option<String> = self.query(redis::cmd("GET").arg(self.key(hash))).await?;
-        value
-            .map(|v| serde_json::from_str(&v).context("invalid drop store record"))
-            .transpose()
+        Ok(value.and_then(|v| parse_record(hash, &v)))
     }
 
     async fn delete(&self, hash: B256) -> anyhow::Result<()> {
@@ -165,6 +173,19 @@ mod tests {
             dropped_at: 1_700_000_000,
             dropped_at_block: Some(123),
         }
+    }
+
+    #[test]
+    fn unknown_code_is_no_record() {
+        let op = dropped_op();
+        let json = serde_json::to_string(&op).unwrap();
+        assert_eq!(parse_record(B256::ZERO, &json), Some(op));
+        for code in ["other", "rejected", "poolFull"] {
+            let unknown = json.replace("\"replaced\"", &format!("\"{code}\""));
+            assert_ne!(unknown, json);
+            assert_eq!(parse_record(B256::ZERO, &unknown), None);
+        }
+        assert_eq!(parse_record(B256::ZERO, "not json"), None);
     }
 
     #[tokio::test]
@@ -245,6 +266,23 @@ mod tests {
 
             store.delete(hash).await.unwrap();
             assert_eq!(store.get(hash).await.unwrap(), None);
+
+            // a record from a version with other codes reads as no record
+            let unknown = serde_json::to_string(&dropped_op())
+                .unwrap()
+                .replace("\"replaced\"", "\"other\"");
+            let _: () = store
+                .query(
+                    redis::cmd("SET")
+                        .arg(store.key(hash))
+                        .arg(unknown)
+                        .arg("EX")
+                        .arg(60),
+                )
+                .await
+                .unwrap();
+            assert_eq!(store.get(hash).await.unwrap(), None);
+            store.delete(hash).await.unwrap();
         }
     }
 
