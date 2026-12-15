@@ -31,9 +31,6 @@ pub use memory::InMemoryDropStore;
 mod recorder;
 pub(crate) use recorder::{DROP_STORE_WRITE_QUEUE_CAPACITY, DropRecorder};
 
-mod redis;
-pub use redis::RedisDropStore;
-
 /// Maximum time a status lookup waits on the drop store
 pub const DROP_STORE_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -56,28 +53,17 @@ pub trait DropStore: Send + Sync + 'static {
     async fn delete(&self, hash: B256) -> anyhow::Result<()>;
 }
 
-/// Creates the drop store: Redis when `redis_uri` is non-empty, in-memory otherwise.
-///
-/// Does not connect to Redis; the connection is made on first use, so an
-/// unreachable Redis does not stop the pool from starting.
-pub fn new_drop_store(
-    redis_uri: &str,
-    chain_id: u64,
-    ttl: Duration,
-) -> anyhow::Result<Arc<dyn DropStore>> {
+/// Creates the in-memory drop store
+pub fn new_drop_store(ttl: Duration) -> anyhow::Result<Arc<dyn DropStore>> {
     anyhow::ensure!(
         ttl.as_secs() >= 1 && ttl.subsec_nanos() == 0 && ttl <= MAX_DROP_STORE_TTL,
         "drop store TTL must be a whole number of seconds between 1 and {}, got {ttl:?}",
         MAX_DROP_STORE_TTL.as_secs()
     );
-    if redis_uri.is_empty() {
-        Ok(Arc::new(InMemoryDropStore::new(
-            ttl,
-            IN_MEMORY_DROP_STORE_MAX_ENTRIES,
-        )))
-    } else {
-        Ok(Arc::new(RedisDropStore::new(redis_uri, chain_id, ttl)?))
-    }
+    Ok(Arc::new(InMemoryDropStore::new(
+        ttl,
+        IN_MEMORY_DROP_STORE_MAX_ENTRIES,
+    )))
 }
 
 #[derive(Metrics, Clone)]
@@ -192,11 +178,11 @@ mod tests {
 
     #[test]
     fn ttl_is_validated() {
-        assert!(new_drop_store("", 1, Duration::ZERO).is_err());
-        assert!(new_drop_store("", 1, Duration::from_millis(500)).is_err());
-        assert!(new_drop_store("", 1, Duration::from_millis(1500)).is_err());
-        assert!(new_drop_store("", 1, Duration::from_secs(u64::MAX)).is_err());
-        assert!(new_drop_store("", 1, MAX_DROP_STORE_TTL).is_ok());
+        assert!(new_drop_store(Duration::ZERO).is_err());
+        assert!(new_drop_store(Duration::from_millis(500)).is_err());
+        assert!(new_drop_store(Duration::from_millis(1500)).is_err());
+        assert!(new_drop_store(Duration::from_secs(u64::MAX)).is_err());
+        assert!(new_drop_store(MAX_DROP_STORE_TTL).is_ok());
     }
 
     #[tokio::test]

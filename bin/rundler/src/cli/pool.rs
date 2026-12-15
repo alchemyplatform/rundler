@@ -24,7 +24,6 @@ use rundler_types::{
     chain::{ChainSpec, ForkActivation, TryIntoWithSpec},
 };
 use rundler_utils::emit::{self, EVENT_CHANNEL_CAPACITY};
-use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::broadcast;
 
 use super::CommonArgs;
@@ -255,22 +254,9 @@ pub struct PoolArgs {
     )]
     pub suspect_rpc_backoff_max_secs: u64,
 
-    /// Redis URI for the store of dropped user operation records, which
-    /// `rundler_getUserOperationStatus` returns as `dropReason`. Works with a
-    /// single node or a cluster. When empty, records are kept in memory and
-    /// lost on restart.
-    // A secret: the URI can carry a password
-    #[arg(
-        long = "pool.drop_store_redis_uri",
-        name = "pool.drop_store_redis_uri",
-        env = "POOL_DROP_STORE_REDIS_URI",
-        hide_env_values = true,
-        default_value = "",
-        value_parser = super::parse_secret
-    )]
-    pub drop_store_redis_uri: SecretString,
-
-    /// How long dropped user operation records are kept, in seconds
+    /// How long dropped user operation records, which
+    /// `rundler_getUserOperationStatus` returns as `dropReason`, are kept in
+    /// memory, in seconds. Records are lost on restart.
     #[arg(
         long = "pool.drop_store_ttl_secs",
         name = "pool.drop_store_ttl_secs",
@@ -283,12 +269,8 @@ pub struct PoolArgs {
 
 impl PoolArgs {
     /// Creates the local pool builder, with the drop store configured by these arguments
-    pub fn local_pool_builder(&self, chain_id: u64) -> anyhow::Result<LocalPoolBuilder> {
-        let drop_store = new_drop_store(
-            self.drop_store_redis_uri.expose_secret(),
-            chain_id,
-            Duration::from_secs(self.drop_store_ttl_secs),
-        )?;
+    pub fn local_pool_builder(&self) -> anyhow::Result<LocalPoolBuilder> {
+        let drop_store = new_drop_store(Duration::from_secs(self.drop_store_ttl_secs))?;
         Ok(LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY).with_drop_store(drop_store))
     }
 
@@ -421,7 +403,7 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
     PoolTask::new(
         task_args,
         event_sender,
-        pool_args.local_pool_builder(chain_spec.id)?,
+        pool_args.local_pool_builder()?,
         providers,
     )
     .spawn(task_spawner)

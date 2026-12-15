@@ -118,7 +118,7 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
         )),
     );
 
-    let pool_builder = pool_args.local_pool_builder(chain_spec.id)?;
+    let pool_builder = pool_args.local_pool_builder()?;
     let pool_handle = pool_builder.get_handle();
 
     let signer_manager = rundler_signer::new_signer_manager(
