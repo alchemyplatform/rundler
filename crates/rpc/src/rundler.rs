@@ -891,7 +891,7 @@ mod tests {
         let mut pool = pool_without_op();
         pool.expect_get_dropped_op().returning(|_| {
             Ok(Some(DroppedOp {
-                code: DropReasonCode::Other,
+                code: DropReasonCode::Expired,
                 message: None,
                 replaced_by: None,
                 entry_point: EP,
@@ -903,7 +903,7 @@ mod tests {
         let json = status_json(&status_api(pool, None)).await;
         assert_eq!(
             json["dropReason"],
-            json!({"code": "other", "droppedAt": "0x1"})
+            json!({"code": "expired", "droppedAt": "0x1"})
         );
     }
 

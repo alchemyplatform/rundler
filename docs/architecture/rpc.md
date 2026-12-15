@@ -392,23 +392,22 @@ The `pendingBundle` object contains:
 The `dropReason` object contains:
 
 - `code`: Why the operation was dropped. One of the codes below.
-- `message`: Human-readable detail, for example the entry point revert reason (`AA21 didn't pay prefund`). Omitted when there is none. The text is not stable; match on `code`.
-- `replacedBy`: The hash of the operation that replaced this one, or of the operation with the same sender and nonce that was mined. Only set for `replaced`.
+- `message`: Human-readable detail. The text is not stable; match on `code`.
+- `replacedBy`: The hash of the operation that took this one's place. Only set for `replaced`.
 - `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
 - `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be one block ahead of the block the mempool was processing. Omitted if unknown.
 
-| `code`               | Meaning                                                                                                  |
-| -------------------- | -------------------------------------------------------------------------------------------------------- |
-| `replaced`           | Replaced by an operation with the same sender and nonce: a higher-fee replacement, or another operation with that nonce that was mined. `replacedBy` is that operation's hash. |
-| `expired`            | The operation's valid time range has ended, or it stayed in the mempool longer than the configured maximum. An operation that is not valid yet, or that the entry point refused with an ambiguous time or block range error (`AA22`, `AA32`, and on EntryPoint v0.9 `AA27`, `AA37`), is reported as `rejected` with the entry point message. |
-| `rejected`           | The bundle builder rejected it, usually because it failed simulation. `message` has the revert reason.  |
-| `conditionNotMet`    | A storage slot condition the operation depends on was not met.                                           |
-| `staleAuthorization` | The operation's EIP-7702 authorization nonce went stale.                                                 |
-| `entityThrottled`    | An entity the operation uses (paymaster, factory, aggregator) was throttled or banned.                  |
-| `poolFull`           | The mempool reached its size limit and evicted the operation.                                            |
-| `submissionFailed`   | Submitting a bundle with the operation repeatedly failed, or the node rejected it.                       |
-| `cancelled`          | Dropped on request with `rundler_dropLocalUserOperation`.                                                |
-| `other`              | Any other reason. New codes may be added; treat unknown codes as `other`.                                |
+| `code`               | Meaning | Enforced by |
+| -------------------- | ------- | ----------- |
+| `expired`            | The operation's own valid time range (the `validUntil` its account or paymaster returned) has ended, judged by block timestamp. The entry point refuses the operation from now on. | Chain |
+| `replaced`           | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) |
+| `sponsorshipExpired` | The operation's bundler sponsorship has expired. | This bundler |
+
+New codes may be added. Clients must tolerate a code they do not know, and treat it as "dropped, reason not understood".
+
+Only these removals are recorded. Every other removal has no `dropReason` and reads as plain "unknown": an operation the bundle builder rejected or removed, one dropped with `rundler_dropLocalUserOperation`, one that stayed in the mempool longer than the configured maximum, one removed because an entity it uses was throttled or banned, and one evicted because the mempool was full.
+
+A removal that only this bundler enforces (`sponsorshipExpired`, and `replaced` by a higher-fee operation) is not recorded if the operation was ever in a bundle this bundler sent. That bundle can still be mined with the operation in it, even after the bundler has replaced it or given up on it, so the bundler does not say the operation was dropped.
 
 A drop is **not terminal**. It means this bundler removed the operation from its mempool and will not bundle it again unless it is resubmitted. A dropped operation can still be mined if:
 
@@ -418,12 +417,11 @@ A drop is **not terminal**. It means this bundler removed the operation from its
 
 The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown".
 
-Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. A `dropReason` is missing, and the response is plain "unknown", when:
+Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
 
 - the bundler restarted, the record expired, or the store reached its limit of 100,000 records and evicted the oldest,
 - the store was slow or unavailable,
-- the operation was mined, or was added to the mempool again,
-- the builder rejected the operation at the moment it was mined, or
+- the operation was mined, or was added to the mempool again, or
 - the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, because it can no longer tell which of them are out of date.
 
 A missing `dropReason` does not mean the operation was not dropped.

@@ -14,7 +14,10 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -586,6 +589,7 @@ where
                             .unwrap()
                             .valid_until
                             .into(),
+                        sent_in_bundle: op.was_sent_in_bundle(),
                     },
                 });
                 expired.push(*hash);
@@ -893,9 +897,7 @@ where
         }
     }
 
-    /// Removes everything, returning the hashes of the live operations removed
-    pub(crate) fn clear(&mut self) -> Vec<B256> {
-        let removed = self.by_hash.keys().copied().collect();
+    pub(crate) fn clear(&mut self) {
         self.by_hash.clear();
         self.by_id.clear();
         self.best.clear();
@@ -909,7 +911,6 @@ where
         self.pool_size = SizeTracker::default();
         self.cache_size = SizeTracker::default();
         self.update_metrics();
-        removed
     }
 
     /// Set pending bundle info for user operations.
@@ -933,7 +934,8 @@ where
         // Only add mappings for UO hashes that exist in the pool
         let mut valid_uo_hashes = HashSet::new();
         for uo_hash in uo_hashes {
-            if self.by_hash.contains_key(&uo_hash) {
+            if let Some(op) = self.by_hash.get(&uo_hash) {
+                op.sent_in_bundle.store(true, AtomicOrdering::Relaxed);
                 self.pending_bundles_by_uo
                     .insert(uo_hash, bundle_info.clone());
                 valid_uo_hashes.insert(uo_hash);
@@ -1031,10 +1033,15 @@ where
         // if replacing, remove the existing operation
         if let Some(old_hash) = self.check_replacement(pool_op.uo())? {
             let new_hash = pool_op.uo().hash();
+            let sent_in_bundle = self
+                .by_hash
+                .get(&old_hash)
+                .is_some_and(|op| op.was_sent_in_bundle());
             self.emit(PoolEvent::RemovedOp {
                 op_hash: old_hash,
                 reason: OpRemovalReason::Replaced {
                     replaced_by: new_hash,
+                    sent_in_bundle,
                 },
             });
             self.remove_operation_by_hash(old_hash);
@@ -1186,6 +1193,9 @@ struct OrderedPoolOperation {
     suspect_state: RwLock<SuspectState>,
     /// On-chain state the operation's required pre-verification gas was priced with at precheck
     pvg_state: PvgState,
+    /// Set once the op has been in a bundle that was sent, and never cleared: a bundle
+    /// the builder has since replaced or given up on can still be mined
+    sent_in_bundle: AtomicBool,
 }
 
 impl OrderedPoolOperation {
@@ -1207,7 +1217,12 @@ impl OrderedPoolOperation {
             added_at_block: current_block_number,
             suspect_state: RwLock::new(SuspectState::default()),
             pvg_state,
+            sent_in_bundle: AtomicBool::new(false),
         }
+    }
+
+    fn was_sent_in_bundle(&self) -> bool {
+        self.sent_in_bundle.load(AtomicOrdering::Relaxed)
     }
 
     fn uo(&self) -> &UserOperationVariant {
@@ -2615,6 +2630,87 @@ mod tests {
 
         pool.do_maintenance(0, Timestamp::from(2), None, GasFees::default(), 0);
         assert_eq!(None, pool.get_operation_by_hash(hash));
+    }
+
+    fn removal_reasons(
+        events: &mut broadcast::Receiver<WithEntryPoint<PoolEvent>>,
+    ) -> Vec<(B256, OpRemovalReason)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e.event {
+                PoolEvent::RemovedOp { op_hash, reason } => Some((op_hash, reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Only the bundler enforces these removals, so the event says whether the op was
+    /// ever in a sent bundle, which could still be mined
+    #[test]
+    fn bundler_enforced_removals_say_whether_the_op_was_sent() {
+        for sent in [false, true] {
+            let mut pool = pool();
+            let mut events = pool.event_sender.subscribe();
+            let sender = Address::random();
+            let builder = Address::random();
+
+            let replaced = create_op_from_required(UserOperationRequiredFields {
+                sender,
+                max_fee_per_gas: 10,
+                ..base_required_fields()
+            });
+            let replacement = create_op_from_required(UserOperationRequiredFields {
+                sender,
+                max_fee_per_gas: 11,
+                ..base_required_fields()
+            });
+            let mut sponsored = create_op(Address::random(), 0, 10);
+            sponsored.perms.bundler_sponsorship = Some(BundlerSponsorship {
+                max_cost: U256::from(100),
+                valid_until: 1,
+            });
+            let other = create_op(Address::random(), 0, 10);
+
+            let replaced_hash = pool.add_operation(replaced, 0, 0).unwrap();
+            let sponsored_hash = pool.add_operation(sponsored, 0, 0).unwrap();
+            let other_hash = pool.add_operation(other, 0, 0).unwrap();
+            if sent {
+                pool.set_pending_bundle(
+                    B256::random(),
+                    1,
+                    builder,
+                    vec![replaced_hash, sponsored_hash],
+                );
+                // The builder moves on to a bundle without them. The first one can
+                // still be mined, so the ops stay marked.
+                pool.set_pending_bundle(B256::random(), 2, builder, vec![other_hash]);
+                assert!(!pool.pending_bundles_by_uo.contains_key(&replaced_hash));
+            }
+
+            let replacement_hash = pool.add_operation(replacement, 0, 0).unwrap();
+            pool.do_maintenance(0, Timestamp::from(2), None, GasFees::default(), 0);
+
+            let mut removed = removal_reasons(&mut events);
+            removed.sort_by_key(|(hash, _)| *hash != replaced_hash);
+            assert_eq!(
+                removed,
+                vec![
+                    (
+                        replaced_hash,
+                        OpRemovalReason::Replaced {
+                            replaced_by: replacement_hash,
+                            sent_in_bundle: sent,
+                        }
+                    ),
+                    (
+                        sponsored_hash,
+                        OpRemovalReason::SponsorshipExpired {
+                            valid_until: Timestamp::from(1),
+                            sent_in_bundle: sent,
+                        }
+                    ),
+                ]
+            );
+        }
     }
 
     #[test]

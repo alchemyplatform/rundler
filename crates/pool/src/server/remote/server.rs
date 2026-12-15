@@ -360,8 +360,7 @@ impl OpPool for OpPoolImpl {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let ops = protos::join_ops_to_remove(hashes, req.rejections);
-        let resp = match self.local_pool.remove_ops(ep, ops).await {
+        let resp = match self.local_pool.remove_ops(ep, hashes).await {
             Ok(_) => RemoveOpsResponse {
                 result: Some(remove_ops_response::Result::Success(RemoveOpsSuccess {})),
             },
