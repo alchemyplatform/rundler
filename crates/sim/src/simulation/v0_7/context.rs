@@ -70,6 +70,11 @@ const VALIDATE_PAYMASTER_USER_OP_METHOD: &str = "0x52b7512c";
 const DEPOSIT_TO_METHOD: &str = "0xb760faf9";
 // Max precompile address 0x10000
 const MAX_PRECOMPILE_ADDRESS: Address = address!("0000000000000000000000000000000000010000");
+// Max size of the top-level exit data recorded by the tracer. Must match the tracer's
+// MAX_TOP_LEVEL_EXIT_DATA_BYTES.
+const MAX_TOP_LEVEL_EXIT_DATA_BYTES: usize = 65_536;
+// Max hex chars of undecodable exit data to include in an error
+const MAX_LOGGED_EXIT_DATA_CHARS: usize = 4_000;
 
 /// A provider for creating `ValidationContext` for entry point v0.7.
 pub(crate) struct ValidationContextProvider<T> {
@@ -109,7 +114,7 @@ where
             ))?
         }
 
-        let mut entry_point_out = match self.parse_top_call(top)? {
+        let mut entry_point_out = match Self::parse_top_call(top)? {
             Ok(validation_output) => validation_output,
             Err(revert) => Err(ViolationError::Violations(vec![
                 SimulationViolation::ValidationRevert(revert),
@@ -263,6 +268,7 @@ struct CallWithResult {
     gas_used: u64,
     exit_type: ExitType,
     exit_data: String,
+    exit_data_truncated: bool,
 }
 
 impl<T> ValidationContextProvider<T> {
@@ -286,6 +292,7 @@ impl<T> ValidationContextProvider<T> {
                         gas_used: exit_info.gas_used,
                         exit_type: exit_info.exit_type,
                         exit_data: exit_info.data,
+                        exit_data_truncated: exit_info.truncated,
                     });
                 }
                 CallInfo::Method(info) => {
@@ -307,6 +314,7 @@ impl<T> ValidationContextProvider<T> {
                     gas_used: exit_info.gas_used,
                     exit_type: exit_info.exit_type,
                     exit_data: exit_info.data,
+                    exit_data_truncated: exit_info.truncated,
                 });
             }
             CallInfo::Method(info) => {
@@ -318,9 +326,15 @@ impl<T> ValidationContextProvider<T> {
     }
 
     fn parse_top_call(
-        &self,
         top: &CallWithResult,
     ) -> anyhow::Result<Result<ValidationOutput, ValidationRevert>> {
+        // A partial result can't be checked against the validation rules, so the op is rejected
+        // instead of returning an error, which would fall back to unsafe simulation.
+        if top.exit_data_truncated {
+            return Ok(Err(ValidationRevert::EntryPoint(format!(
+                "simulateValidation output exceeds the bundler trace limit of {MAX_TOP_LEVEL_EXIT_DATA_BYTES} bytes"
+            ))));
+        }
         match top.exit_type {
             ExitType::Revert => {
                 let bytes: Bytes = hex::decode(top.exit_data.clone())
@@ -334,7 +348,13 @@ impl<T> ValidationContextProvider<T> {
                 if let Ok(res) = ValidationResult::abi_decode(&b) {
                     Ok(Ok(res.try_into().map_err(anyhow::Error::msg)?))
                 } else {
-                    bail!("Failed to decode validation output {}", top.exit_data);
+                    bail!(
+                        "Failed to decode validation output of {} bytes: {}",
+                        b.len(),
+                        top.exit_data
+                            .get(..MAX_LOGGED_EXIT_DATA_CHARS)
+                            .unwrap_or(&top.exit_data)
+                    );
                 }
             }
         }
@@ -549,7 +569,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use rundler_contracts::v0_7::ReturnInfo;
+
     use super::*;
+    use crate::simulation::v0_7::tracer::ExitInfo;
 
     #[test]
     fn slotnum_is_a_forbidden_opcode() {
@@ -572,5 +595,76 @@ mod tests {
             phase.forbidden_opcodes_used,
             vec!["0x0000000000000000000000000000000000000001:SLOTNUM".to_string()]
         );
+    }
+
+    fn top_call(
+        exit_type: ExitType,
+        exit_data: String,
+        exit_data_truncated: bool,
+    ) -> CallWithResult {
+        CallWithResult {
+            call_type: Opcode::CALL,
+            method: SIMULATE_VALIDATION_METHOD.to_string(),
+            to: Address::ZERO,
+            from: Address::ZERO,
+            value: None,
+            gas: 0,
+            gas_used: 0,
+            exit_type,
+            exit_data,
+            exit_data_truncated,
+        }
+    }
+
+    fn encoded_validation_result(paymaster_context_len: usize) -> String {
+        let result = ValidationResult {
+            returnInfo: ReturnInfo {
+                paymasterContext: vec![1u8; paymaster_context_len].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        hex::encode_prefixed(ValidationResult::abi_encode(&result))
+    }
+
+    #[test]
+    fn decodes_validation_result_with_large_paymaster_context() {
+        let top = top_call(ExitType::Return, encoded_validation_result(2_000), false);
+        let output = ValidationContextProvider::<()>::parse_top_call(&top)
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.return_info.paymaster_context.len(), 2_000);
+    }
+
+    #[test]
+    fn rejects_truncated_top_level_exit() {
+        for exit_type in [ExitType::Return, ExitType::Revert] {
+            let top = top_call(exit_type, encoded_validation_result(10), true);
+            let revert = ValidationContextProvider::<()>::parse_top_call(&top)
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(revert, ValidationRevert::EntryPoint(_)));
+        }
+    }
+
+    #[test]
+    fn undecodable_result_error_is_bounded() {
+        let top = top_call(
+            ExitType::Return,
+            format!("0x{}", "ab".repeat(10_000)),
+            false,
+        );
+        let error = ValidationContextProvider::<()>::parse_top_call(&top)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("10000 bytes"));
+        assert!(error.len() < MAX_LOGGED_EXIT_DATA_CHARS + 100);
+    }
+
+    #[test]
+    fn exit_info_is_not_truncated_by_default() {
+        let exit: ExitInfo =
+            serde_json::from_str(r#"{"type": "RETURN", "gasUsed": 0, "data": "0x"}"#).unwrap();
+        assert!(!exit.truncated);
     }
 }
