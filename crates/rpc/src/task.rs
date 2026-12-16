@@ -187,6 +187,11 @@ where
                     .eth_api_settings
                     .user_operation_event_block_distance,
             )
+            .event_block_distance_fallback(
+                self.args
+                    .eth_api_settings
+                    .user_operation_event_block_distance_fallback,
+            )
             .build();
 
         let mut module = RpcModule::new(());

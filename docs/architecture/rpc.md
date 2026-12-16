@@ -418,10 +418,19 @@ A drop is **not terminal**. It means this bundler removed the operation from its
 
 The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown".
 
+A `dropReason` is returned only when this request's mined lookup searched every block from the drop to the head. If the operation had been mined after the drop, that lookup would have found it and the status would be "mined". In practice:
+
+- With a limited block range, a reason stops being returned once the drop is older than the searched range. The range is limited by the `fromBlock` you pass, by the bundler's maximum block range, and, when the bundler is configured with a fallback block distance (`--user_operation_event_block_distance_fallback`), by that distance for requests without a block range.
+- The searched range has to start at least 16 blocks before `droppedAtBlock`, because `droppedAtBlock` can be a little later than the block the operation was really removed at. The 16 is a judgement, not a derived bound.
+- A range that does not extend to the head, a block hash, or a range with an open bound returns no reason.
+- A reason can be briefly missing right after the drop, and, for a request with an explicit block range, when a new block lands while the request is being served. Ask again.
+- A record without a `droppedAtBlock` returns no reason.
+
 Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
 
 - the bundler restarted, the record expired, or the store reached its limit of 100,000 records and evicted the oldest,
 - the store was slow or unavailable,
+- this request did not search every block from the drop to the head (see above),
 - the operation was mined, or was added to the mempool again, or
 - the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, and after a lost chain event also those of the following minute, because it can no longer tell which of them are out of date.
 
