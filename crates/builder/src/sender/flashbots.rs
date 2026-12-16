@@ -317,8 +317,12 @@ impl FlashbotsClient {
     {
         let response = self.sign_send_request(body).await?;
         let status = response.status();
+        // A relay URL can carry a key, so keep it out of reqwest's errors.
         let text = response.text().await.map_err(|e| {
-            FlashbotsError::Transport(anyhow!("failed to read Flashbots response body: {e:?}"))
+            FlashbotsError::Transport(anyhow!(
+                "failed to read Flashbots response body: {:?}",
+                e.without_url()
+            ))
         })?;
 
         let envelope: JsonRpcEnvelope<T> = serde_json::from_str(&text).map_err(|e| {
@@ -373,7 +377,10 @@ impl FlashbotsClient {
             .send()
             .await
             .map_err(|e| {
-                FlashbotsError::Transport(anyhow!("failed to send request to Flashbots: {e:?}"))
+                FlashbotsError::Transport(anyhow!(
+                    "failed to send request to Flashbots: {:?}",
+                    e.without_url()
+                ))
             })
     }
 }

@@ -13,11 +13,11 @@
 
 use std::task::{Context, Poll};
 
-use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcError};
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut};
 use alloy_transport_http::{
     Http,
-    reqwest::{Client, Response},
+    reqwest::{self, Client, Response},
 };
 use tower::Service;
 use url::Url;
@@ -33,8 +33,8 @@ pub(crate) const MAX_TRACE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const DEBUG_TRACE_TRANSACTION: &str = "debug_traceTransaction";
 
 /// alloy's reqwest transport, except that it stops reading a `debug_traceTransaction`
-/// response once the response passes a size limit. Other requests go to alloy's
-/// transport unchanged.
+/// response once the response passes a size limit, and it removes the URL from request
+/// errors. Other requests go to alloy's transport unchanged.
 #[derive(Clone, Debug)]
 pub(crate) struct CappedHttp {
     http: Http<Client>,
@@ -90,14 +90,30 @@ impl Service<RequestPacket> for CappedHttp {
     }
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
-        if request
+        let response = if request
             .method_names()
             .any(|method| method == DEBUG_TRACE_TRANSACTION)
         {
             Box::pin(self.clone().send_capped(request))
         } else {
             self.http.call(request)
+        };
+        Box::pin(async move { response.await.map_err(remove_url) })
+    }
+}
+
+/// Removes the URL from a reqwest error. Node URLs often carry an API key, and reqwest
+/// prints the URL in both the `Display` and `Debug` output of its errors, which callers
+/// log. The error keeps its type, so retry policies can still inspect it.
+fn remove_url(error: TransportError) -> TransportError {
+    match error {
+        RpcError::Transport(TransportErrorKind::Custom(error)) => {
+            match error.downcast::<reqwest::Error>() {
+                Ok(error) => TransportErrorKind::custom(error.without_url()),
+                Err(error) => RpcError::Transport(TransportErrorKind::Custom(error)),
+            }
         }
+        error => error,
     }
 }
 
@@ -140,7 +156,9 @@ mod tests {
     use tiny_http::{Header, Response, Server, StatusCode};
 
     use super::*;
-    use crate::{AlloyNetworkConfig, EvmProvider, ProviderError, new_alloy_evm_provider};
+    use crate::{
+        AlloyNetworkConfig, EvmProvider, ProviderError, new_alloy_evm_provider, new_alloy_provider,
+    };
 
     type Body = (Box<dyn Read + Send>, usize);
 
@@ -392,5 +410,42 @@ mod tests {
         // Provider errors keep at most 1024 bytes of a response, note included.
         assert!(text.len() <= 1024, "kept {} bytes of the trace", text.len());
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_alloy_provider_keeps_the_url_out_of_request_errors() {
+        // A port that nothing listens on, so every request fails to connect.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let config = AlloyNetworkConfig {
+            rpc_url: format!("http://127.0.0.1:{port}/v2/test-api-key")
+                .parse()
+                .unwrap(),
+            rate_limit_retry_enabled: false,
+            ..Default::default()
+        };
+        let provider = new_alloy_provider(&config).unwrap();
+
+        // Most requests go to alloy's transport; traces go through `send_capped`.
+        let block_number_err = provider.get_block_number().await.unwrap_err();
+        let trace_err = provider
+            .debug_trace_transaction(B256::ZERO, GethDebugTracingOptions::default())
+            .await
+            .unwrap_err();
+        for err in [block_number_err, trace_err] {
+            let RpcError::Transport(TransportErrorKind::Custom(custom)) = &err else {
+                panic!("unexpected error: {err}");
+            };
+            assert!(custom.is::<reqwest::Error>(), "unexpected error: {err}");
+            for text in [err.to_string(), format!("{err:?}")] {
+                assert!(
+                    !text.contains("test-api-key"),
+                    "error shows the URL: {text}"
+                );
+            }
+        }
     }
 }
