@@ -819,8 +819,8 @@ impl From<RundlerDropReasonCode> for DropReasonCode {
     fn from(code: RundlerDropReasonCode) -> Self {
         match code {
             RundlerDropReasonCode::Replaced => DropReasonCode::Replaced,
-            RundlerDropReasonCode::Expired => DropReasonCode::Expired,
-            RundlerDropReasonCode::SponsorshipExpired => DropReasonCode::SponsorshipExpired,
+            RundlerDropReasonCode::ExpiredOnChain => DropReasonCode::ExpiredOnChain,
+            RundlerDropReasonCode::ExpiredOffChain => DropReasonCode::ExpiredOffChain,
         }
     }
 }
@@ -831,8 +831,8 @@ impl TryFrom<DropReasonCode> for RundlerDropReasonCode {
     fn try_from(code: DropReasonCode) -> Result<Self, Self::Error> {
         match code {
             DropReasonCode::Replaced => Ok(RundlerDropReasonCode::Replaced),
-            DropReasonCode::Expired => Ok(RundlerDropReasonCode::Expired),
-            DropReasonCode::SponsorshipExpired => Ok(RundlerDropReasonCode::SponsorshipExpired),
+            DropReasonCode::ExpiredOnChain => Ok(RundlerDropReasonCode::ExpiredOnChain),
+            DropReasonCode::ExpiredOffChain => Ok(RundlerDropReasonCode::ExpiredOffChain),
             DropReasonCode::Unspecified => Err(ConversionError::InvalidEnumValue(code as i32)),
         }
     }
@@ -847,6 +847,7 @@ impl From<&RundlerDroppedOp> for DroppedOp {
             entry_point: op.entry_point.to_proto_bytes(),
             dropped_at: op.dropped_at,
             dropped_at_block: op.dropped_at_block,
+            expired_at: op.expired_at,
         }
     }
 }
@@ -867,6 +868,7 @@ impl TryFrom<DroppedOp> for RundlerDroppedOp {
             entry_point: from_bytes(&op.entry_point)?,
             dropped_at: op.dropped_at,
             dropped_at_block: op.dropped_at_block,
+            expired_at: op.expired_at,
         })
     }
 }
@@ -985,9 +987,10 @@ mod tests {
         use rundler_types::pool::{DropReasonCode, DroppedOp};
 
         let op = DroppedOp {
-            code: DropReasonCode::Replaced,
-            message: Some("replaced".to_string()),
+            code: DropReasonCode::ExpiredOffChain,
+            message: Some("bundler sponsorship expired".to_string()),
             replaced_by: Some(B256::repeat_byte(3)),
+            expired_at: Some(7),
             entry_point: Address::repeat_byte(4),
             dropped_at: 5,
             dropped_at_block: Some(6),
@@ -995,8 +998,14 @@ mod tests {
         let proto = super::DroppedOp::from(&op);
         assert_eq!(DroppedOp::try_from(proto.clone()).unwrap(), op);
 
-        let unknown = super::DroppedOp { code: 999, ..proto };
-        assert!(DroppedOp::try_from(unknown).is_err());
+        // 2 and 3 are the retired `expired` and `sponsorshipExpired`
+        for code in [2, 3, 999] {
+            let unknown = super::DroppedOp {
+                code,
+                ..proto.clone()
+            };
+            assert!(DroppedOp::try_from(unknown).is_err());
+        }
     }
 
     /// `R` survives the trip to a remote builder: a reservoir-mode op stays one.

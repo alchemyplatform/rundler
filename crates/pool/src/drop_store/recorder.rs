@@ -235,6 +235,7 @@ impl DropRecorder {
                         code: drop_reason.code,
                         message: Some(drop_reason.message),
                         replaced_by: drop_reason.replaced_by,
+                        expired_at: drop_reason.expired_at,
                         entry_point: event.entry_point,
                         dropped_at: self.stamp(),
                         dropped_at_block: self.latest_block,
@@ -500,11 +501,9 @@ mod tests {
             panic!("expected a record");
         };
         assert_eq!(h, hash);
-        assert_eq!(op.code, DropReasonCode::Expired);
-        assert_eq!(
-            op.message.as_deref(),
-            Some("valid time range ended at unix time 100")
-        );
+        assert_eq!(op.code, DropReasonCode::ExpiredOnChain);
+        assert_eq!(op.message.as_deref(), Some("valid time range ended"));
+        assert_eq!(op.expired_at, Some(100));
         assert_eq!(op.entry_point, EP);
         assert_eq!(op.dropped_at_block, Some(42));
     }
@@ -566,7 +565,7 @@ mod tests {
         handle.await.unwrap();
 
         let record = store.get(dropped).await.unwrap().unwrap();
-        assert_eq!(record.code, DropReasonCode::Expired);
+        assert_eq!(record.code, DropReasonCode::ExpiredOnChain);
         assert_eq!(store.get(no_reason).await.unwrap(), None);
         assert!(record.dropped_at > 0);
         assert_eq!(store.get(re_added).await.unwrap(), None);

@@ -274,9 +274,10 @@ mod tests {
         async fn get(&self, _hash: B256) -> anyhow::Result<Option<DroppedOp>> {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(Some(DroppedOp {
-                code: DropReasonCode::Expired,
+                code: DropReasonCode::ExpiredOnChain,
                 message: None,
                 replaced_by: None,
+                expired_at: None,
                 entry_point: Address::ZERO,
                 dropped_at: 0,
                 dropped_at_block: None,

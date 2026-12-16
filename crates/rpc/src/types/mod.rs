@@ -372,6 +372,9 @@ pub(crate) struct RpcDropReason {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) replaced_by: Option<B256>,
     /// Unix seconds
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expired_at: Option<U64>,
+    /// Unix seconds
     pub(crate) dropped_at: U64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dropped_at_block: Option<U64>,
@@ -383,6 +386,7 @@ impl From<DroppedOp> for RpcDropReason {
             code: op.code,
             message: op.message,
             replaced_by: op.replaced_by,
+            expired_at: op.expired_at.map(U64::from),
             dropped_at: U64::from(op.dropped_at),
             dropped_at_block: op.dropped_at_block.map(U64::from),
         }
