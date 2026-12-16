@@ -52,12 +52,12 @@ struct RundlerApiMetrics {
     drop_reason_lookup_failures: Counter,
 }
 
-/// Best effort: any failure or timeout returns `None`, so the caller gets plain `unknown`
 /// How many blocks before `droppedAtBlock` the mined lookup must start. The drop
 /// recorder can be ahead of the mempool when it stamps a record, so the operation may
 /// have been mined a few blocks before the recorded one. A judgement, not a derived bound.
 const DROP_REASON_BLOCK_MARGIN: u64 = 16;
 
+/// Best effort: any failure or timeout returns `None`, so the caller gets plain `unknown`
 async fn lookup_drop_reason(
     uo_hash: B256,
     lookup: impl Future<Output = PoolResult<Option<DroppedOp>>>,
@@ -561,12 +561,14 @@ where
         .await?;
         let dropped_at_block = reason.dropped_at_block?.to::<u64>();
 
-        if searched.caller_supplied {
-            // the range has to reach the head as it is now
-            if to < self.evm_provider.get_block_number().await.ok()? {
-                return None;
-            }
-        } else if let Some(fallback) = self.entry_point_router.event_block_distance_fallback() {
+        // The range has to reach the head as it is now: a block that landed while the
+        // lookup ran may have mined the operation.
+        if to < self.evm_provider.get_block_number().await.ok()? {
+            return None;
+        }
+        if !searched.caller_supplied
+            && let Some(fallback) = self.entry_point_router.event_block_distance_fallback()
+        {
             // the lookup may have retried over this narrower range
             let fallback = searched
                 .max_block_range
@@ -892,7 +894,7 @@ mod tests {
         pool: MockPool,
         mined: Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>,
     ) -> RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider> {
-        status_api_with_distances(pool, mined, None, None)
+        status_api_with_distances(pool, mined, None, None, vec![HEAD])
     }
 
     fn status_api_with_distances(
@@ -900,9 +902,15 @@ mod tests {
         mined: Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>,
         event_block_distance: Option<u64>,
         event_block_distance_fallback: Option<u64>,
+        // head returned by each lookup in turn; the last one repeats
+        heads: Vec<u64>,
     ) -> RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider> {
         let mut provider = MockEvmProvider::default();
-        provider.expect_get_block_number().returning(|| Ok(HEAD));
+        let mut lookups = 0;
+        provider.expect_get_block_number().returning(move || {
+            lookups += 1;
+            Ok(heads[(lookups - 1).min(heads.len() - 1)])
+        });
         let router = EntryPointRouterBuilder::default()
             .add_route(FakeRoute { mined })
             .event_block_distance(event_block_distance)
@@ -1018,7 +1026,9 @@ mod tests {
         block_option: Option<FilterBlockOption>,
         event_block_distance: Option<u64>,
         event_block_distance_fallback: Option<u64>,
+        max_block_range: Option<u64>,
         dropped_at_block: Option<u64>,
+        heads: Vec<u64>,
     }
 
     impl Default for Lookup {
@@ -1027,7 +1037,9 @@ mod tests {
                 block_option: None,
                 event_block_distance: None,
                 event_block_distance_fallback: None,
+                max_block_range: None,
                 dropped_at_block: Some(DROPPED_AT_BLOCK),
+                heads: vec![HEAD],
             }
         }
     }
@@ -1052,10 +1064,11 @@ mod tests {
             None,
             lookup.event_block_distance,
             lookup.event_block_distance_fallback,
+            lookup.heads,
         );
         let options = EventBlockOptions {
             block_option: lookup.block_option,
-            max_block_range: None,
+            max_block_range: lookup.max_block_range,
         };
         let status = api
             .get_user_operation_status(B256::repeat_byte(1), options, true)
@@ -1136,6 +1149,50 @@ mod tests {
         assert!(
             !has_drop_reason(Lookup {
                 dropped_at_block: Some(HEAD + 1),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// A block that lands while the mined lookup runs was not searched
+    #[tokio::test]
+    async fn no_drop_reason_when_the_head_moved_during_the_lookup() {
+        // without a range the head is read once to resolve the window, then again
+        assert!(
+            !has_drop_reason(Lookup {
+                heads: vec![HEAD, HEAD + 1],
+                ..Default::default()
+            })
+            .await
+        );
+        // a numeric range needs no head to resolve
+        assert!(
+            !has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START, HEAD),
+                heads: vec![HEAD + 1],
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// The per-request maximum caps the fallback retry, as it does in the lookup
+    #[tokio::test]
+    async fn per_request_max_block_range_bounds_the_searched_range() {
+        let fallback = Some(HEAD - EARLIEST_START + 100);
+        assert!(
+            has_drop_reason(Lookup {
+                event_block_distance_fallback: fallback,
+                max_block_range: Some(HEAD - EARLIEST_START),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            !has_drop_reason(Lookup {
+                event_block_distance_fallback: fallback,
+                max_block_range: Some(HEAD - EARLIEST_START - 1),
                 ..Default::default()
             })
             .await

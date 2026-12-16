@@ -187,15 +187,20 @@ mod tests {
     async fn disabled_ignores_headers() {
         let inner = RecordingService::default();
         let saw = inner.saw_permissions.clone();
+        let saw_drop_reason = inner.saw_drop_reason.clone();
         let mut svc = PermissionsHeaderLayer::new(false).layer(inner);
 
         let resp = svc
-            .call(request_with(&[("x-rundler-trusted", "true")]))
+            .call(request_with(&[
+                ("x-rundler-trusted", "true"),
+                ("x-rundler-drop-reason", "true"),
+            ]))
             .await
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(*saw.lock().unwrap(), Some(false));
+        assert_eq!(*saw_drop_reason.lock().unwrap(), None);
     }
 
     #[tokio::test]

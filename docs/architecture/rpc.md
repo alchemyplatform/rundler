@@ -425,10 +425,10 @@ The mined lookup always runs first: if a dropped operation is later mined, the s
 
 A `dropReason` is returned only when this request's mined lookup searched every block from the drop to the head. If the operation had been mined after the drop, that lookup would have found it and the status would be "mined". In practice:
 
-- With a limited block range, a reason stops being returned once the drop is older than the searched range. The range is limited by the `fromBlock` you pass, by the bundler's maximum block range, and, when the bundler is configured with a fallback block distance (`--user_operation_event_block_distance_fallback`), by that distance for requests without a block range.
+- With a limited block range, a reason stops being returned once the drop is older than the searched range. The range is limited by the `fromBlock` you pass, by the bundler's maximum block range (`--user_operation_event_block_distance`, or the `X-Rundler-Max-Block-Range` header, which also caps the fallback distance), and, when the bundler is configured with a fallback block distance (`--user_operation_event_block_distance_fallback`), by that distance for requests without a block range.
 - The searched range has to start at least 16 blocks before `droppedAtBlock`, because `droppedAtBlock` can be a little later than the block the operation was really removed at. The 16 is a judgement, not a derived bound.
-- A range that does not extend to the head, a block hash, or a range with an open bound returns no reason.
-- A reason can be briefly missing right after the drop, and, for a request with an explicit block range, when a new block lands while the request is being served. Ask again.
+- A range that does not extend to the head, or a block hash, returns no reason. A range with only one bound is first widened to the maximum block range and then checked like any other; without a maximum block range it returns no reason.
+- A reason can be briefly missing right after the drop, and whenever a new block lands while the request is being served. Ask again.
 - A record without a `droppedAtBlock` returns no reason.
 
 Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory, or in Redis when `--pool.drop_store_redis_uri` is set (a cluster with `--pool.drop_store_redis_cluster`). Each Redis key space must be used by one bundler's pool per chain only. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
