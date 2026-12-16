@@ -164,8 +164,6 @@ pub enum OpRemovalReason {
     SponsorshipExpired {
         /// Time until which the sponsorship was valid
         valid_until: Timestamp,
-        /// Whether the op was ever in a bundle that was sent
-        sent_in_bundle: bool,
     },
     /// Op was removed because it stayed in the pool longer than the configured maximum
     ExceededMaxTimeInPool {
@@ -184,8 +182,6 @@ pub enum OpRemovalReason {
     Replaced {
         /// Hash of the new operation that replaced this one
         replaced_by: B256,
-        /// Whether the replaced op was ever in a bundle that was sent
-        sent_in_bundle: bool,
     },
     /// Op was removed for an operation with higher fees, which the pool then evicted
     /// to stay within its size limit
@@ -236,12 +232,9 @@ pub(crate) struct DropReason {
 impl OpRemovalReason {
     /// Maps the removal to the drop reason callers are told, if any.
     ///
-    /// A caller may act on a reason, for example resend an operation it believes is dead,
-    /// so only removals that cannot be misleading have one:
-    /// - Removals the chain enforces (`Expired`, `SameNonceMined`).
-    /// - `Replaced` and `SponsorshipExpired`, which only this bundler enforces, unless
-    ///   the operation was ever in a bundle that was sent. That bundle can still be
-    ///   mined, with the operation in it.
+    /// Only removals decided in the pool have one: those the chain enforces (`Expired`,
+    /// `SameNonceMined`), and `Replaced` and `SponsorshipExpired`, which only this
+    /// bundler enforces. A bundle already sent with such an operation can still be mined.
     ///
     /// Every other removal has no drop reason.
     pub(crate) fn drop_reason(&self) -> Option<DropReason> {
@@ -258,27 +251,19 @@ impl OpRemovalReason {
                 Some(*mined_hash),
                 None,
             ),
-            OpRemovalReason::Replaced {
-                replaced_by,
-                sent_in_bundle: false,
-            } => (
+            OpRemovalReason::Replaced { replaced_by } => (
                 DropReasonCode::Replaced,
                 "replaced by an operation with higher fees",
                 Some(*replaced_by),
                 None,
             ),
-            OpRemovalReason::SponsorshipExpired {
-                valid_until,
-                sent_in_bundle: false,
-            } => (
+            OpRemovalReason::SponsorshipExpired { valid_until } => (
                 DropReasonCode::ExpiredOffChain,
                 "bundler sponsorship expired",
                 None,
                 Some(valid_until.seconds_since_epoch()),
             ),
-            OpRemovalReason::Replaced { .. }
-            | OpRemovalReason::SponsorshipExpired { .. }
-            | OpRemovalReason::Requested
+            OpRemovalReason::Requested
             | OpRemovalReason::Mined { .. }
             | OpRemovalReason::ThrottledAndOld { .. }
             | OpRemovalReason::EntityRemoved { .. }
@@ -338,7 +323,7 @@ impl Display for OpPoolEvent {
             OpPoolEvent::RemovedOp { op_hash, reason } => {
                 write!(f, "Removed op from pool.    Op hash: {:?}", op_hash)?;
                 match reason {
-                    OpRemovalReason::Replaced { replaced_by, .. } => {
+                    OpRemovalReason::Replaced { replaced_by } => {
                         write!(
                             f,
                             "    Reason: Replaced {{ replaced_by: {:?} }}",
@@ -428,45 +413,24 @@ mod tests {
         assert_eq!(same_nonce.expired_at, None);
     }
 
-    /// An op that was in a sent bundle can still be mined by it, so the bundler does
-    /// not say it was dropped
     #[test]
-    fn bundler_enforced_removals_have_a_drop_reason_unless_the_op_was_sent() {
+    fn bundler_enforced_removals_have_a_drop_reason() {
         let replaced_by = B256::repeat_byte(2);
-        let replaced = OpRemovalReason::Replaced {
-            replaced_by,
-            sent_in_bundle: false,
-        }
-        .drop_reason()
-        .unwrap();
+        let replaced = OpRemovalReason::Replaced { replaced_by }
+            .drop_reason()
+            .unwrap();
         assert_eq!(replaced.code, DropReasonCode::Replaced);
         assert_eq!(replaced.replaced_by, Some(replaced_by));
         assert_eq!(replaced.expired_at, None);
-        assert_eq!(
-            code(OpRemovalReason::Replaced {
-                replaced_by,
-                sent_in_bundle: true,
-            }),
-            None
-        );
 
-        let valid_until = Timestamp::new(VALID_UNTIL);
         let sponsorship = OpRemovalReason::SponsorshipExpired {
-            valid_until,
-            sent_in_bundle: false,
+            valid_until: Timestamp::new(VALID_UNTIL),
         }
         .drop_reason()
         .unwrap();
         assert_eq!(sponsorship.code, DropReasonCode::ExpiredOffChain);
         assert_eq!(sponsorship.message, "bundler sponsorship expired");
         assert_eq!(sponsorship.expired_at, Some(VALID_UNTIL));
-        assert_eq!(
-            code(OpRemovalReason::SponsorshipExpired {
-                valid_until,
-                sent_in_bundle: true,
-            }),
-            None
-        );
     }
 
     #[test]

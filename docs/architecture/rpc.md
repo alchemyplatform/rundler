@@ -401,14 +401,14 @@ The `dropReason` object contains:
 | `code`            | Meaning | Enforced by | What a client can do |
 | ----------------- | ------- | ----------- | -------------------- |
 | `expiredOnChain`  | The operation's own valid time range has ended, judged by block timestamp. `expiredAt` is the `validUntil` its account or paymaster returned when the bundler validated it; the entry point rejects the operation after that time unless validation now returns a later deadline, which an account or paymaster that reads its deadline from storage can do. | Chain | Sign a new operation with a new deadline. |
-| `expiredOffChain` | A deadline that only this bundler enforces has passed. The operation itself may still be valid. Today the only such deadline is a bundler sponsorship; `message` names the cause and `expiredAt` is the deadline. | This bundler | Resubmit the operation, with a new sponsorship if it needs one. |
+| `expiredOffChain` | A deadline that only this bundler enforces has passed. The operation itself may still be valid. Today the only such deadline is a bundler sponsorship; `message` names the cause and `expiredAt` is the deadline. | This bundler | Resubmit the operation, with a new sponsorship if it needs one. It keeps its sender and nonce, so at most one of the two is mined. |
 | `replaced`        | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) | Follow the operation in `replacedBy`. |
 
 New codes may be added. Clients must tolerate a code they do not know, and treat it as "dropped, reason not understood".
 
 Only these removals are recorded. Every other removal has no `dropReason` and reads as plain "unknown": an operation the bundle builder rejected or removed, one dropped with `rundler_dropLocalUserOperation`, one that stayed in the mempool longer than the configured maximum, one removed because an entity it uses was throttled or banned, and one evicted because the mempool was full.
 
-A removal that only this bundler enforces (`expiredOffChain`, and `replaced` by a higher-fee operation) is not recorded if the operation was ever in a bundle this bundler sent. That bundle can still be mined with the operation in it, even after the bundler has replaced it or given up on it, so the bundler does not say the operation was dropped.
+The two reasons that only this bundler enforces (`expiredOffChain`, and `replaced` by a higher-fee operation) are best effort. They say that this bundler stopped trying to include the operation, and why, as of the moment of the response. If a bundle with the operation in it was already broadcast, it can still be mined afterwards, and the status then becomes "mined". Only one operation per sender and nonce can be mined, so do not treat one of these drops as final until that nonce is used on chain.
 
 A drop is **not terminal**. It means this bundler removed the operation from its mempool and will not bundle it again unless it is resubmitted. A dropped operation can still be mined if:
 
