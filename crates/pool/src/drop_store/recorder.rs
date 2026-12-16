@@ -585,7 +585,6 @@ mod tests {
             B256::repeat_byte(1),
             OpRemovalReason::Replaced {
                 replaced_by: new_hash,
-                sent_in_bundle: false,
             },
         )) else {
             panic!("expected a record");
@@ -665,7 +664,6 @@ mod tests {
                 hash,
                 OpRemovalReason::Replaced {
                     replaced_by: B256::repeat_byte(2),
-                    sent_in_bundle: false,
                 },
             ))
             .expect("drop is recorded");
@@ -1014,7 +1012,6 @@ mod tests {
                     hash,
                     OpRemovalReason::Replaced {
                         replaced_by: B256::repeat_byte(9),
-                        sent_in_bundle: false,
                     },
                 ))
                 .unwrap(),
