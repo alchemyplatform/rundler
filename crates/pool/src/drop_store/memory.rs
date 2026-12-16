@@ -165,6 +165,7 @@ mod tests {
             code,
             message: Some("message".to_string()),
             replaced_by: None,
+            expired_at: None,
             entry_point: Address::ZERO,
             dropped_at: 1,
             dropped_at_block: Some(2),
@@ -191,12 +192,12 @@ mod tests {
 
         // overwrite
         store
-            .record(hash(1), dropped(DropReasonCode::Expired))
+            .record(hash(1), dropped(DropReasonCode::ExpiredOnChain))
             .await
             .unwrap();
         assert_eq!(
             store.get(hash(1)).await.unwrap(),
-            Some(dropped(DropReasonCode::Expired))
+            Some(dropped(DropReasonCode::ExpiredOnChain))
         );
 
         store.delete(hash(1)).await.unwrap();
@@ -209,7 +210,7 @@ mod tests {
         let store = InMemoryDropStore::new(ttl, 10);
         let start = Instant::now();
 
-        store.record_at(hash(1), dropped(DropReasonCode::Expired), start);
+        store.record_at(hash(1), dropped(DropReasonCode::ExpiredOnChain), start);
         assert!(
             store
                 .get_at(hash(1), start + ttl - Duration::from_secs(1))
@@ -218,7 +219,11 @@ mod tests {
         assert!(store.get_at(hash(1), start + ttl).is_none());
 
         // expired records are pruned on the next write
-        store.record_at(hash(2), dropped(DropReasonCode::Expired), start + ttl);
+        store.record_at(
+            hash(2),
+            dropped(DropReasonCode::ExpiredOnChain),
+            start + ttl,
+        );
         assert_eq!(store.len(), 1);
         assert!(store.get_at(hash(2), start + ttl).is_some());
     }
@@ -228,11 +233,11 @@ mod tests {
         let store = InMemoryDropStore::new(Duration::from_secs(60), 2);
         let now = Instant::now();
 
-        store.record_at(hash(1), dropped(DropReasonCode::Expired), now);
-        store.record_at(hash(2), dropped(DropReasonCode::Expired), now);
+        store.record_at(hash(1), dropped(DropReasonCode::ExpiredOnChain), now);
+        store.record_at(hash(2), dropped(DropReasonCode::ExpiredOnChain), now);
         // re-recording hash 1 makes hash 2 the oldest
         store.record_at(hash(1), dropped(DropReasonCode::Replaced), now);
-        store.record_at(hash(3), dropped(DropReasonCode::Expired), now);
+        store.record_at(hash(3), dropped(DropReasonCode::ExpiredOnChain), now);
 
         assert_eq!(store.len(), 2);
         assert!(store.get_at(hash(2), now).is_none());
@@ -248,7 +253,7 @@ mod tests {
         let store = InMemoryDropStore::new(Duration::from_secs(60), 2);
         let now = Instant::now();
         for _ in 0..100 {
-            store.record_at(hash(1), dropped(DropReasonCode::Expired), now);
+            store.record_at(hash(1), dropped(DropReasonCode::ExpiredOnChain), now);
         }
         assert_eq!(store.len(), 1);
         assert!(store.state.lock().order.len() <= 4);

@@ -225,6 +225,7 @@ pub(crate) struct DropReason {
     pub(crate) code: DropReasonCode,
     pub(crate) message: String,
     pub(crate) replaced_by: Option<B256>,
+    pub(crate) expired_at: Option<u64>,
 }
 
 impl OpRemovalReason {
@@ -240,38 +241,36 @@ impl OpRemovalReason {
     ///
     /// Every other removal has no drop reason.
     pub(crate) fn drop_reason(&self) -> Option<DropReason> {
-        let (code, message, replaced_by) = match self {
+        let (code, message, replaced_by, expired_at) = match self {
             OpRemovalReason::Expired { valid_until } => (
-                DropReasonCode::Expired,
-                format!(
-                    "valid time range ended at unix time {}",
-                    valid_until.seconds_since_epoch()
-                ),
+                DropReasonCode::ExpiredOnChain,
+                "valid time range ended",
                 None,
+                Some(valid_until.seconds_since_epoch()),
             ),
             OpRemovalReason::SameNonceMined { mined_hash } => (
                 DropReasonCode::Replaced,
-                "another operation with the same sender and nonce was mined".to_string(),
+                "another operation with the same sender and nonce was mined",
                 Some(*mined_hash),
+                None,
             ),
             OpRemovalReason::Replaced {
                 replaced_by,
                 sent_in_bundle: false,
             } => (
                 DropReasonCode::Replaced,
-                "replaced by an operation with higher fees".to_string(),
+                "replaced by an operation with higher fees",
                 Some(*replaced_by),
+                None,
             ),
             OpRemovalReason::SponsorshipExpired {
                 valid_until,
                 sent_in_bundle: false,
             } => (
-                DropReasonCode::SponsorshipExpired,
-                format!(
-                    "bundler sponsorship expired at unix time {}",
-                    valid_until.seconds_since_epoch()
-                ),
+                DropReasonCode::ExpiredOffChain,
+                "bundler sponsorship expired",
                 None,
+                Some(valid_until.seconds_since_epoch()),
             ),
             OpRemovalReason::Replaced { .. }
             | OpRemovalReason::SponsorshipExpired { .. }
@@ -287,8 +286,9 @@ impl OpRemovalReason {
         };
         Some(DropReason {
             code,
-            message,
+            message: message.to_string(),
             replaced_by,
+            expired_at,
         })
     }
 }
@@ -410,8 +410,9 @@ mod tests {
         }
         .drop_reason()
         .unwrap();
-        assert_eq!(expired.code, DropReasonCode::Expired);
+        assert_eq!(expired.code, DropReasonCode::ExpiredOnChain);
         assert_eq!(expired.replaced_by, None);
+        assert_eq!(expired.expired_at, Some(VALID_UNTIL));
 
         let mined_hash = B256::repeat_byte(1);
         let same_nonce = OpRemovalReason::SameNonceMined { mined_hash }
@@ -419,6 +420,7 @@ mod tests {
             .unwrap();
         assert_eq!(same_nonce.code, DropReasonCode::Replaced);
         assert_eq!(same_nonce.replaced_by, Some(mined_hash));
+        assert_eq!(same_nonce.expired_at, None);
     }
 
     /// An op that was in a sent bundle can still be mined by it, so the bundler does
@@ -434,6 +436,7 @@ mod tests {
         .unwrap();
         assert_eq!(replaced.code, DropReasonCode::Replaced);
         assert_eq!(replaced.replaced_by, Some(replaced_by));
+        assert_eq!(replaced.expired_at, None);
         assert_eq!(
             code(OpRemovalReason::Replaced {
                 replaced_by,
@@ -443,13 +446,15 @@ mod tests {
         );
 
         let valid_until = Timestamp::new(VALID_UNTIL);
-        assert_eq!(
-            code(OpRemovalReason::SponsorshipExpired {
-                valid_until,
-                sent_in_bundle: false,
-            }),
-            Some(DropReasonCode::SponsorshipExpired)
-        );
+        let sponsorship = OpRemovalReason::SponsorshipExpired {
+            valid_until,
+            sent_in_bundle: false,
+        }
+        .drop_reason()
+        .unwrap();
+        assert_eq!(sponsorship.code, DropReasonCode::ExpiredOffChain);
+        assert_eq!(sponsorship.message, "bundler sponsorship expired");
+        assert_eq!(sponsorship.expired_at, Some(VALID_UNTIL));
         assert_eq!(
             code(OpRemovalReason::SponsorshipExpired {
                 valid_until,

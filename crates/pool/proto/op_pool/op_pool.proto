@@ -732,14 +732,20 @@ message DroppedOp {
   // Unix time in seconds when the drop was recorded
   uint64 dropped_at = 5;
   optional uint64 dropped_at_block = 6;
+  // Unix time in seconds of the deadline that passed, for the expiry codes
+  optional uint64 expired_at = 7;
 }
 
 // New codes can be added. A reader that does not know a code returns no record.
 enum DropReasonCode {
   DROP_REASON_CODE_UNSPECIFIED = 0;
   DROP_REASON_CODE_REPLACED = 1;
-  DROP_REASON_CODE_EXPIRED = 2;
-  DROP_REASON_CODE_SPONSORSHIP_EXPIRED = 3;
+  DROP_REASON_CODE_EXPIRED_ON_CHAIN = 4;
+  DROP_REASON_CODE_EXPIRED_OFF_CHAIN = 5;
+
+  // Retired names; a reader treats these numbers as unknown codes
+  reserved 2, 3;
+  reserved "DROP_REASON_CODE_EXPIRED", "DROP_REASON_CODE_SPONSORSHIP_EXPIRED";
 }
 
 message PendingBundleInfo {

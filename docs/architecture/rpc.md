@@ -394,20 +394,21 @@ The `dropReason` object contains:
 - `code`: Why the operation was dropped. One of the codes below.
 - `message`: Human-readable detail. The text is not stable; match on `code`.
 - `replacedBy`: The hash of the operation that took this one's place. Only set for `replaced`.
+- `expiredAt`: Unix timestamp (seconds) of the deadline that passed. Only set for `expiredOnChain` and `expiredOffChain`.
 - `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
 - `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be one block ahead of the block the mempool was processing. Omitted if unknown.
 
-| `code`               | Meaning | Enforced by |
-| -------------------- | ------- | ----------- |
-| `expired`            | The operation's own valid time range (the `validUntil` its account or paymaster returned) has ended, judged by block timestamp. The entry point refuses the operation from now on. | Chain |
-| `replaced`           | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) |
-| `sponsorshipExpired` | The operation's bundler sponsorship has expired. | This bundler |
+| `code`            | Meaning | Enforced by | What a client can do |
+| ----------------- | ------- | ----------- | -------------------- |
+| `expiredOnChain`  | The operation's own valid time range (the `validUntil` its account or paymaster returned) has ended, judged by block timestamp. The entry point refuses the operation from now on. `expiredAt` is that `validUntil`. | Chain | Sign a new operation with a new deadline. |
+| `expiredOffChain` | A deadline that only this bundler enforces has passed. The operation itself may still be valid. Today the only such deadline is a bundler sponsorship; `message` names the cause and `expiredAt` is the deadline. | This bundler | Resubmit the operation, with a new sponsorship if it needs one. |
+| `replaced`        | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) | Follow the operation in `replacedBy`. |
 
 New codes may be added. Clients must tolerate a code they do not know, and treat it as "dropped, reason not understood".
 
 Only these removals are recorded. Every other removal has no `dropReason` and reads as plain "unknown": an operation the bundle builder rejected or removed, one dropped with `rundler_dropLocalUserOperation`, one that stayed in the mempool longer than the configured maximum, one removed because an entity it uses was throttled or banned, and one evicted because the mempool was full.
 
-A removal that only this bundler enforces (`sponsorshipExpired`, and `replaced` by a higher-fee operation) is not recorded if the operation was ever in a bundle this bundler sent. That bundle can still be mined with the operation in it, even after the bundler has replaced it or given up on it, so the bundler does not say the operation was dropped.
+A removal that only this bundler enforces (`expiredOffChain`, and `replaced` by a higher-fee operation) is not recorded if the operation was ever in a bundle this bundler sent. That bundle can still be mined with the operation in it, even after the bundler has replaced it or given up on it, so the bundler does not say the operation was dropped.
 
 A drop is **not terminal**. It means this bundler removed the operation from its mempool and will not bundle it again unless it is resubmitted. A dropped operation can still be mined if:
 
@@ -468,6 +469,7 @@ Known limits of a returned `dropReason`:
       code: "replaced",             // see the table above
       message: "replaced by an operation with higher fees", // omitted if none
       replacedBy: "0x...",          // bytes32, omitted unless code is "replaced"
+      expiredAt: "0x...",           // uint64, unix timestamp (seconds), only for the two expiry codes
       droppedAt: "0x675890a1",      // uint64, unix timestamp (seconds)
       droppedAtBlock: "0x1922c5a"   // uint64, omitted if unknown
     }

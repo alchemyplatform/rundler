@@ -826,6 +826,7 @@ mod tests {
             code: DropReasonCode::Replaced,
             message: Some("replaced by an operation with higher fees".to_string()),
             replaced_by: Some(B256::repeat_byte(2)),
+            expired_at: None,
             entry_point: EP,
             dropped_at: 0x675890a1,
             dropped_at_block: Some(0x1922c5a),
@@ -887,13 +888,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_drop_reasons_carry_expired_at() {
+        for (code, message, name) in [
+            (
+                DropReasonCode::ExpiredOnChain,
+                "valid time range ended",
+                "expiredOnChain",
+            ),
+            (
+                DropReasonCode::ExpiredOffChain,
+                "bundler sponsorship expired",
+                "expiredOffChain",
+            ),
+        ] {
+            let mut pool = pool_without_op();
+            pool.expect_get_dropped_op().returning(move |_| {
+                Ok(Some(DroppedOp {
+                    code,
+                    message: Some(message.to_string()),
+                    replaced_by: None,
+                    expired_at: Some(0x67588f00),
+                    ..dropped_op()
+                }))
+            });
+
+            let json = status_json(&status_api(pool, None)).await;
+            assert_eq!(
+                json["dropReason"],
+                json!({
+                    "code": name,
+                    "message": message,
+                    "expiredAt": "0x67588f00",
+                    "droppedAt": "0x675890a1",
+                    "droppedAtBlock": "0x1922c5a",
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn drop_reason_omits_missing_fields() {
         let mut pool = pool_without_op();
         pool.expect_get_dropped_op().returning(|_| {
             Ok(Some(DroppedOp {
-                code: DropReasonCode::Expired,
+                code: DropReasonCode::ExpiredOnChain,
                 message: None,
                 replaced_by: None,
+                expired_at: None,
                 entry_point: EP,
                 dropped_at: 1,
                 dropped_at_block: None,
@@ -903,7 +944,7 @@ mod tests {
         let json = status_json(&status_api(pool, None)).await;
         assert_eq!(
             json["dropReason"],
-            json!({"code": "expired", "droppedAt": "0x1"})
+            json!({"code": "expiredOnChain", "droppedAt": "0x1"})
         );
     }
 
