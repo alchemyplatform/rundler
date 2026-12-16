@@ -11,6 +11,7 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
+use alloy_json_rpc::RpcError;
 use alloy_primitives::{Address, B256, Bytes, TxHash, U64, U256};
 use alloy_provider::{ext::DebugApi, network::TransactionBuilder};
 use alloy_rpc_types_eth::{
@@ -22,6 +23,8 @@ use alloy_rpc_types_trace::geth::{
 };
 use alloy_serde::WithOtherFields;
 use anyhow::Context;
+use metrics::Counter;
+use metrics_derive::Metrics;
 use rundler_contracts::utils::{
     GetBalances::{self, GetBalancesInstance},
     GetCodeHashes::{self, GetCodeHashesInstance},
@@ -29,8 +32,12 @@ use rundler_contracts::utils::{
     StorageLoader,
 };
 use rundler_types::ExpectedStorage;
-use serde_json::json;
-use tracing::instrument;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, SeqAccess, Visitor},
+};
+use serde_json::{Map, Value, json, map::Entry};
+use tracing::{debug, instrument};
 
 use crate::{
     AlloyProvider, Block, EvmCall, EvmProvider, ProviderResult, RpcRecv, RpcSend,
@@ -136,7 +143,14 @@ where
 
     #[instrument(skip(self))]
     async fn get_full_block(&self, block_id: BlockId) -> ProviderResult<Option<Block>> {
-        Ok(self.inner.get_block(block_id).full().await?)
+        // Match before converting to `ProviderError`, which cuts the response text short.
+        match self.inner.get_block(block_id).full().await {
+            Err(RpcError::DeserError { err, text }) => match decode_full_block_fallback(&text) {
+                Some(block) => Ok(Some(block)),
+                None => Err(RpcError::DeserError { err, text }.into()),
+            },
+            res => Ok(res?),
+        }
     }
 
     #[instrument(skip_all)]
@@ -391,8 +405,354 @@ where
     }
 }
 
+/// The type of the OP Stack post-exec transaction added in the Lagoon (Upgrade 22) hardfork.
+const POST_EXEC_TX_TYPE: &str = "0x7d";
+
+/// Decodes a full block from the text of a block that alloy failed to decode.
+///
+/// The text is decoded again, accepting a key written twice with the same value, such as the
+/// `type` of a post-exec (`0x7D`) transaction, but not a key written twice with different values.
+/// alloy has already merged any duplicate keys in a pending block before it gets here.
+///
+/// If the block still doesn't decode and its last transaction is a post-exec transaction without
+/// a sender that doesn't decode on its own, the block is decoded without it: it's a system
+/// transaction, which chain sync has no use for. Otherwise this returns `None`.
+fn decode_full_block_fallback(text: &str) -> Option<Block> {
+    let metrics = EvmProviderMetrics::default();
+    let DedupedValue(mut block) = serde_json::from_str(text).ok()?;
+    if let Ok(block) = Block::deserialize(&block) {
+        metrics.full_block_decode_fallbacks.increment(1);
+        return Some(block);
+    }
+
+    let txs = block.get_mut("transactions")?.as_array_mut()?;
+    let last = txs.last()?;
+    if !is_unsigned_post_exec_tx(last) {
+        return None;
+    }
+    let err = Transaction::deserialize(last).err()?;
+    let hash = last
+        .get("hash")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    debug!("Skipping post-exec transaction {hash} that failed to decode: {err}");
+    txs.pop();
+
+    let block = Block::deserialize(&block).ok()?;
+    metrics.full_block_decode_fallbacks.increment(1);
+    metrics.skipped_post_exec_txs.increment(1);
+    Some(block)
+}
+
+fn is_unsigned_post_exec_tx(tx: &Value) -> bool {
+    let is_post_exec = tx
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|ty| ty.eq_ignore_ascii_case(POST_EXEC_TX_TYPE));
+    let sender = tx.get("from").filter(|from| !from.is_null());
+    is_post_exec
+        && sender.is_none_or(|from| {
+            from.as_str().and_then(|from| from.parse().ok()) == Some(Address::ZERO)
+        })
+}
+
+/// A JSON value that accepts an object key written twice with the same value, and rejects one
+/// written twice with different values.
+struct DedupedValue(Value);
+
+impl<'de> Deserialize<'de> for DedupedValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(DedupedValueVisitor).map(Self)
+    }
+}
+
+struct DedupedValueVisitor;
+
+impl<'de> Visitor<'de> for DedupedValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(DedupedValue(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some((key, DedupedValue(value))) = map.next_entry::<String, _>()? {
+            match object.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value);
+                }
+                Entry::Occupied(entry) if *entry.get() == value => {}
+                Entry::Occupied(entry) => {
+                    return Err(de::Error::custom(format!(
+                        "duplicate key `{}` with different values",
+                        entry.key()
+                    )));
+                }
+            }
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+#[derive(Metrics)]
+#[metrics(scope = "provider_evm")]
+struct EvmProviderMetrics {
+    #[metric(
+        describe = "the count of full blocks decoded only after alloy failed to decode them."
+    )]
+    full_block_decode_fallbacks: Counter,
+    #[metric(
+        describe = "the count of post-exec transactions left out of full blocks because they failed to decode."
+    )]
+    skipped_post_exec_txs: Counter,
+}
+
 #[cfg(test)]
 mod tests {
+    use alloy_primitives::{address, b256};
+    use alloy_provider::{ProviderBuilder, network::AnyNetwork};
+    use alloy_transport::mock::{Asserter, MockResponse};
+    use serde_json::value::RawValue;
+
+    use super::*;
+    use crate::ProviderError;
+
+    /// Unichain Sepolia block 0x433aea7 as the public RPC returns it. Its last transaction is a
+    /// post-exec (`0x7D`) transaction.
+    const POST_EXEC_BLOCK: &str = include_str!("testdata/unichain_sepolia/block_0x433aea7.json");
+    const POST_EXEC_TX_HASH: B256 =
+        b256!("0x2b4f4ab7abac5ac011ed867c9946cbfd158f86b7689ad34162ce0543efe5e2f7");
+    const POST_EXEC_BLOCK_HASH: B256 =
+        b256!("0x224975767739867795833342a501cb8555993f8f5d9053b76b075ad8f2d0b113");
+
+    fn post_exec_block() -> Value {
+        serde_json::from_str(POST_EXEC_BLOCK).unwrap()
+    }
+
+    /// The block with the post-exec transaction's `type` key written twice.
+    fn duplicate_post_exec_type(block: &Value) -> String {
+        let text = block.to_string();
+        let duplicated = text.replacen(r#""type":"0x7d""#, r#""type":"0x7d","type":"0x7d""#, 1);
+        assert_eq!(duplicated.len(), text.len() + 14);
+        duplicated
+    }
+
+    /// Writes `field` into the block object again, after its other fields.
+    fn append_to_block(text: &str, field: &str) -> String {
+        format!("{},{field}}}", text.strip_suffix('}').unwrap())
+    }
+
+    fn remove_tx_sender(block: &mut Value, index: usize) {
+        block["transactions"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("from");
+    }
+
+    fn provider_returning(response: String) -> AlloyEvmProvider<impl AlloyProvider + use<>> {
+        let asserter = Asserter::new();
+        asserter.push(MockResponse::Success(
+            RawValue::from_string(response).unwrap(),
+        ));
+        AlloyEvmProvider::new(
+            ProviderBuilder::new()
+                .network::<AnyNetwork>()
+                .connect_mocked_client(asserter),
+        )
+    }
+
+    fn tx_hashes(block: &Block) -> Vec<B256> {
+        block.transactions.hashes().collect()
+    }
+
+    async fn assert_deser_error(response: String) {
+        let err = provider_returning(response)
+            .get_full_block(BlockId::latest())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            ProviderError::RPC(RpcError::DeserError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_keeps_post_exec_tx_that_decodes() {
+        let provider = provider_returning(post_exec_block().to_string());
+
+        let block = provider
+            .get_full_block(BlockId::latest())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block.transactions.len(), 4);
+        assert_eq!(tx_hashes(&block).last(), Some(&POST_EXEC_TX_HASH));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_decodes_post_exec_tx_with_duplicate_type() {
+        let response = duplicate_post_exec_type(&post_exec_block());
+        assert!(serde_json::from_str::<Block>(&response).is_err());
+        let provider = provider_returning(response);
+
+        let block = provider
+            .get_full_block(BlockId::hash(POST_EXEC_BLOCK_HASH))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block, serde_json::from_str(POST_EXEC_BLOCK).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_on_duplicate_keys_with_different_values() {
+        let block = post_exec_block();
+        let text = block.to_string();
+        let sender = block["transactions"][1]["from"].as_str().unwrap();
+        let sender_field = format!(r#""from":"{sender}""#);
+        let conflicting_sender = text.replacen(
+            &sender_field,
+            &format!(r#"{sender_field},"from":"{}""#, Address::ZERO),
+            1,
+        );
+        assert_ne!(conflicting_sender, text);
+
+        for response in [
+            append_to_block(&text, &format!(r#""hash":{}"#, block["parentHash"])),
+            append_to_block(&text, r#""transactions":[]"#),
+            conflicting_sender,
+            append_to_block(&duplicate_post_exec_type(&block), r#""transactions":[]"#),
+        ] {
+            assert_deser_error(response).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_skips_post_exec_tx_that_fails_to_decode() {
+        let mut missing_sender = post_exec_block();
+        remove_tx_sender(&mut missing_sender, 3);
+        let mut null_sender = post_exec_block();
+        null_sender["transactions"][3]["from"] = Value::Null;
+        let mut zero_sender_bad_index = post_exec_block();
+        zero_sender_bad_index["transactions"][3]["from"] = json!(Address::ZERO);
+        zero_sender_bad_index["transactions"][3]["transactionIndex"] = json!("not a number");
+
+        for response in [missing_sender, null_sender, zero_sender_bad_index] {
+            let block = provider_returning(response.to_string())
+                .get_full_block(BlockId::hash(POST_EXEC_BLOCK_HASH))
+                .await
+                .unwrap()
+                .unwrap();
+
+            assert_eq!(block.header.number, 0x433aea7);
+            assert_eq!(block.transactions.len(), 3);
+            assert!(!tx_hashes(&block).contains(&POST_EXEC_TX_HASH));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_skips_post_exec_tx_that_fails_to_decode_in_pending_block() {
+        let mut response = post_exec_block();
+        remove_tx_sender(&mut response, 3);
+        let provider = provider_returning(response.to_string());
+
+        let block = provider
+            .get_full_block(BlockId::pending())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(block.transactions.len(), 3);
+        assert!(!tx_hashes(&block).contains(&POST_EXEC_TX_HASH));
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_other_tx_fails_to_decode() {
+        let mut missing_sender = post_exec_block();
+        remove_tx_sender(&mut missing_sender, 1);
+        assert_deser_error(missing_sender.to_string()).await;
+
+        let mut bad_index = post_exec_block();
+        bad_index["transactions"][2]["transactionIndex"] = json!("not a number");
+        assert_deser_error(bad_index.to_string()).await;
+
+        let mut last_without_sender = post_exec_block();
+        last_without_sender["transactions"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        remove_tx_sender(&mut last_without_sender, 2);
+        assert_deser_error(last_without_sender.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_post_exec_tx_is_not_skippable() {
+        let mut not_last = post_exec_block();
+        remove_tx_sender(&mut not_last, 3);
+        not_last["transactions"].as_array_mut().unwrap().swap(1, 3);
+        assert_deser_error(not_last.to_string()).await;
+
+        let mut signed = post_exec_block();
+        signed["transactions"][3]["from"] =
+            json!(address!("0x1111111111111111111111111111111111111111"));
+        signed["transactions"][3]["transactionIndex"] = json!("not a number");
+        assert_deser_error(signed.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_header_fails_to_decode() {
+        let mut response = post_exec_block();
+        response["number"] = json!("not a number");
+        assert_deser_error(response.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn test_get_full_block_returns_error_when_block_fails_to_decode_after_skipping() {
+        let mut response = post_exec_block();
+        remove_tx_sender(&mut response, 3);
+        response["number"] = json!("not a number");
+        assert_deser_error(response.to_string()).await;
+    }
+
     // TODO: on_anvil() only works if the network is Ethereum, but we need AnyNetwork
 
     // use alloy_provider::{network::AnyNetwork, ProviderBuilder};
