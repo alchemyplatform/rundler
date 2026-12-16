@@ -21,7 +21,7 @@ pub enum DropReasonCode {
     /// Another operation with the same sender and nonce took its place: either one
     /// with higher fees replaced it in the pool, or one was mined
     Replaced,
-    /// The operation's own valid time range has ended, so the chain rejects it
+    /// The valid time range the operation had when it was admitted has ended
     ExpiredOnChain,
     /// A deadline only the bundler enforces has passed, such as a bundler
     /// sponsorship. The operation itself may still be valid.
@@ -64,14 +64,6 @@ mod tests {
             (DropReasonCode::ExpiredOffChain, "expiredOffChain"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), expected);
-        }
-    }
-
-    /// A record under a retired name is unreadable, so it is served as no record
-    #[test]
-    fn retired_code_names_do_not_parse() {
-        for name in ["expired", "sponsorshipExpired"] {
-            assert!(serde_json::from_value::<DropReasonCode>(name.into()).is_err());
         }
     }
 }

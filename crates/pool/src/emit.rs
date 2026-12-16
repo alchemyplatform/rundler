@@ -154,8 +154,7 @@ pub enum OpRemovalReason {
         /// The throttled entity
         entity: Entity,
     },
-    /// Op was removed because its onchain valid time range ended, so the entry point
-    /// refuses it from now on
+    /// Op was removed because the valid time range it had when it was admitted ended
     Expired {
         /// Op was valid until this timestamp
         valid_until: Timestamp,
@@ -187,6 +186,12 @@ pub enum OpRemovalReason {
         replaced_by: B256,
         /// Whether the replaced op was ever in a bundle that was sent
         sent_in_bundle: bool,
+    },
+    /// Op was removed for an operation with higher fees, which the pool then evicted
+    /// to stay within its size limit
+    ReplacementDiscarded {
+        /// Hash of the evicted operation
+        replaced_by: B256,
     },
     /// Op was removed because the provider terminally rejected its
     /// single-operation bundle
@@ -233,8 +238,7 @@ impl OpRemovalReason {
     ///
     /// A caller may act on a reason, for example resend an operation it believes is dead,
     /// so only removals that cannot be misleading have one:
-    /// - Removals the chain enforces (`Expired`, `SameNonceMined`): the operation can
-    ///   no longer be mined.
+    /// - Removals the chain enforces (`Expired`, `SameNonceMined`).
     /// - `Replaced` and `SponsorshipExpired`, which only this bundler enforces, unless
     ///   the operation was ever in a bundle that was sent. That bundle can still be
     ///   mined, with the operation in it.
@@ -281,6 +285,7 @@ impl OpRemovalReason {
             | OpRemovalReason::EntityThrottled { .. }
             | OpRemovalReason::ExceededMaxTimeInPool { .. }
             | OpRemovalReason::PoolSizeExceeded
+            | OpRemovalReason::ReplacementDiscarded { .. }
             | OpRemovalReason::TerminalRpcError
             | OpRemovalReason::RepeatedNonTerminalRpcFailure => return None,
         };
@@ -484,6 +489,9 @@ mod tests {
                 max_time_in_pool: Duration::from_secs(1),
             },
             OpRemovalReason::PoolSizeExceeded,
+            OpRemovalReason::ReplacementDiscarded {
+                replaced_by: B256::ZERO,
+            },
             OpRemovalReason::TerminalRpcError,
             OpRemovalReason::RepeatedNonTerminalRpcFailure,
         ] {

@@ -13,7 +13,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering as AtomicOrdering},
@@ -89,6 +89,10 @@ impl From<PoolConfig> for PoolInnerConfig {
     }
 }
 
+/// Sent hashes remembered after their op leaves the pool. An op still in the pool
+/// keeps its own mark however many are sent after it.
+const MAX_SENT_IN_BUNDLE_HASHES: usize = 100_000;
+
 /// Pool of user operations
 #[derive(Debug)]
 pub(crate) struct PoolInner<D> {
@@ -122,6 +126,10 @@ pub(crate) struct PoolInner<D> {
     pending_bundles_by_uo: HashMap<B256, PendingBundleInfo>,
     /// Mapping from builder address to (tx_hash, set of UO hashes) in their pending bundle
     pending_bundles_by_builder: HashMap<Address, (B256, HashSet<B256>)>,
+    /// Hashes most recently sent in a bundle, kept when the op leaves the pool so an op
+    /// that comes back with the same hash is still marked as sent
+    sent_in_bundle: HashSet<B256>,
+    sent_in_bundle_order: VecDeque<B256>,
     /// Count of operations by entity address
     count_by_address: HashMap<Address, EntityCounter>,
     /// Submission ID counter
@@ -172,6 +180,8 @@ where
             preconfirmed_uos_at_block_number: HashMap::new(),
             pending_bundles_by_uo: HashMap::new(),
             pending_bundles_by_builder: HashMap::new(),
+            sent_in_bundle: HashSet::new(),
+            sent_in_bundle_order: VecDeque::new(),
             count_by_address: HashMap::new(),
             submission_id: 0,
             pool_size: SizeTracker::default(),
@@ -934,6 +944,14 @@ where
         // Only add mappings for UO hashes that exist in the pool
         let mut valid_uo_hashes = HashSet::new();
         for uo_hash in uo_hashes {
+            if self.sent_in_bundle.insert(uo_hash) {
+                self.sent_in_bundle_order.push_back(uo_hash);
+                if self.sent_in_bundle_order.len() > MAX_SENT_IN_BUNDLE_HASHES
+                    && let Some(oldest) = self.sent_in_bundle_order.pop_front()
+                {
+                    self.sent_in_bundle.remove(&oldest);
+                }
+            }
             if let Some(op) = self.by_hash.get(&uo_hash) {
                 op.sent_in_bundle.store(true, AtomicOrdering::Relaxed);
                 self.pending_bundles_by_uo
@@ -1031,20 +1049,18 @@ where
     ) -> MempoolResult<B256> {
         // Check if operation already known or replacing an existing operation
         // if replacing, remove the existing operation
+        let hash = pool_op.uo().hash();
+        let mut replaced = None;
         if let Some(old_hash) = self.check_replacement(pool_op.uo())? {
-            let new_hash = pool_op.uo().hash();
             let sent_in_bundle = self
                 .by_hash
                 .get(&old_hash)
                 .is_some_and(|op| op.was_sent_in_bundle());
-            self.emit(PoolEvent::RemovedOp {
-                op_hash: old_hash,
-                reason: OpRemovalReason::Replaced {
-                    replaced_by: new_hash,
-                    sent_in_bundle,
-                },
-            });
             self.remove_operation_by_hash(old_hash);
+            replaced = Some((old_hash, sent_in_bundle));
+        }
+        if self.sent_in_bundle.contains(&hash) {
+            pool_op.sent_in_bundle.store(true, AtomicOrdering::Relaxed);
         }
 
         // update counts
@@ -1056,7 +1072,6 @@ where
         }
 
         // create and insert ordered operation
-        let hash = pool_op.uo().hash();
         self.pool_size += pool_op.mem_size();
         self.by_hash.insert(hash, pool_op.clone());
         self.by_id.insert(pool_op.uo().id(), pool_op.clone());
@@ -1076,8 +1091,23 @@ where
                 reason: OpRemovalReason::PoolSizeExceeded,
             });
         }
+        let discarded = removed.contains(&hash);
+        if let Some((old_hash, sent_in_bundle)) = replaced {
+            let reason = if discarded {
+                OpRemovalReason::ReplacementDiscarded { replaced_by: hash }
+            } else {
+                OpRemovalReason::Replaced {
+                    replaced_by: hash,
+                    sent_in_bundle,
+                }
+            };
+            self.emit(PoolEvent::RemovedOp {
+                op_hash: old_hash,
+                reason,
+            });
+        }
 
-        if removed.contains(&hash) {
+        if discarded {
             Err(MempoolError::DiscardedOnInsert)?;
         }
 
@@ -2711,6 +2741,84 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// The bundle an op was sent in can still be mined after the op left the pool and
+    /// came back with the same hash, or if the op was not in the pool at the time
+    #[test]
+    fn sent_mark_outlives_the_op_in_the_pool() {
+        let mut pool = pool();
+        let mut events = pool.event_sender.subscribe();
+        let mut sponsored = create_op(Address::random(), 0, 10);
+        sponsored.perms.bundler_sponsorship = Some(BundlerSponsorship {
+            max_cost: U256::from(100),
+            valid_until: 1,
+        });
+        let absent = create_op(Address::random(), 0, 10);
+        let absent_hash = absent.uo.hash();
+
+        let sponsored_hash = pool.add_operation(sponsored.clone(), 0, 0).unwrap();
+        pool.set_pending_bundle(
+            B256::random(),
+            1,
+            Address::random(),
+            vec![sponsored_hash, absent_hash],
+        );
+        pool.remove_operation_by_hash(sponsored_hash).unwrap();
+        pool.add_operation(sponsored, 0, 0).unwrap();
+        pool.add_operation(absent, 0, 0).unwrap();
+        assert!(pool.by_hash[&absent_hash].was_sent_in_bundle());
+
+        pool.do_maintenance(0, Timestamp::from(2), None, GasFees::default(), 0);
+        assert_eq!(
+            removal_reasons(&mut events),
+            vec![(
+                sponsored_hash,
+                OpRemovalReason::SponsorshipExpired {
+                    valid_until: Timestamp::from(1),
+                    sent_in_bundle: true,
+                }
+            )]
+        );
+    }
+
+    /// The replaced op must not be reported as replaced by an op nobody has
+    #[test]
+    fn replacement_discarded_on_insert_is_not_a_replacement() {
+        let mut pool = da_pool_with_capacity(2);
+        let mut events = pool.event_sender.subscribe();
+        let sender = Address::random();
+        let replaced = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 10,
+            ..base_required_fields()
+        });
+        let replacement = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 11,
+            ..base_required_fields()
+        });
+        let replacement_hash = replacement.uo.hash();
+
+        let replaced_hash = pool.add_operation(replaced, 0, 0).unwrap();
+        pool.add_operation(create_op(Address::random(), 0, 10), 0, 0)
+            .unwrap();
+        pool.config.max_size_of_pool_bytes = mem_size_of_ordered_pool_op();
+
+        let result = pool.add_operation(replacement, 0, INELIGIBLE_PVG);
+        assert!(matches!(result, Err(MempoolError::DiscardedOnInsert)));
+        assert_eq!(
+            removal_reasons(&mut events),
+            vec![
+                (replacement_hash, OpRemovalReason::PoolSizeExceeded),
+                (
+                    replaced_hash,
+                    OpRemovalReason::ReplacementDiscarded {
+                        replaced_by: replacement_hash
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]

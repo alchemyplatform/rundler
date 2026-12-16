@@ -396,11 +396,11 @@ The `dropReason` object contains:
 - `replacedBy`: The hash of the operation that took this one's place. Only set for `replaced`.
 - `expiredAt`: Unix timestamp (seconds) of the deadline that passed. Only set for `expiredOnChain` and `expiredOffChain`.
 - `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
-- `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be one block ahead of the block the mempool was processing. Omitted if unknown.
+- `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be a block ahead of or behind the block the mempool was processing. Omitted if unknown.
 
 | `code`            | Meaning | Enforced by | What a client can do |
 | ----------------- | ------- | ----------- | -------------------- |
-| `expiredOnChain`  | The operation's own valid time range (the `validUntil` its account or paymaster returned) has ended, judged by block timestamp. The entry point refuses the operation from now on. `expiredAt` is that `validUntil`. | Chain | Sign a new operation with a new deadline. |
+| `expiredOnChain`  | The operation's own valid time range has ended, judged by block timestamp. `expiredAt` is the `validUntil` its account or paymaster returned when the bundler validated it; the entry point rejects the operation after that time unless validation now returns a later deadline, which an account or paymaster that reads its deadline from storage can do. | Chain | Sign a new operation with a new deadline. |
 | `expiredOffChain` | A deadline that only this bundler enforces has passed. The operation itself may still be valid. Today the only such deadline is a bundler sponsorship; `message` names the cause and `expiredAt` is the deadline. | This bundler | Resubmit the operation, with a new sponsorship if it needs one. |
 | `replaced`        | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) | Follow the operation in `replacedBy`. |
 
@@ -423,13 +423,13 @@ Drop records are best effort, and when in doubt the bundler returns no reason ra
 - the record expired, or, with the in-memory store, the bundler restarted or the store reached its limit of 100,000 records and evicted the oldest,
 - the store was slow or unavailable, or a delete in the store has not succeeded yet (the record is withheld until it does). A Redis outage long enough to fill the write queue, or to leave more than 10,000 deletes pending, makes the bundler stop returning every reason recorded before that moment, until it restarts,
 - the operation was mined, or was added to the mempool again, or
-- the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, because it can no longer tell which of them are out of date.
+- the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, and after a lost chain event also those of the following minute, because it can no longer tell which of them are out of date.
 
 A missing `dropReason` does not mean the operation was not dropped.
 
 Known limits of a returned `dropReason`:
 
-- It describes the moment of the drop. If the operation named in `replacedBy` was mined and a reorg later orphans that block, the record is kept and still says it was mined.
+- It describes the moment of the drop. If the operation named in `replacedBy` was mined and a reorg later orphans that block, the record is deleted, unless the bundler has made more than 20,000 such records since; it then stops returning every earlier record instead.
 - An operation resubmitted while a status request is in flight can be reported once more with its old reason.
 - Records are per bundler instance. Another instance does not know that an operation dropped here is pending there.
 - With Redis, records survive a restart but the bundler's memory of pending deletes does not. If the bundler stops before a delete reaches Redis (for example Redis was unavailable, or the process was killed with the delete still queued), an operation that was added to the mempool again, or mined, before the restart can be reported after it with its old reason, once it is no longer in the mempool and not found mined.

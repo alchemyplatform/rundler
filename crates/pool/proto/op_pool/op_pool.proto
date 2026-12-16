@@ -740,12 +740,8 @@ message DroppedOp {
 enum DropReasonCode {
   DROP_REASON_CODE_UNSPECIFIED = 0;
   DROP_REASON_CODE_REPLACED = 1;
-  DROP_REASON_CODE_EXPIRED_ON_CHAIN = 4;
-  DROP_REASON_CODE_EXPIRED_OFF_CHAIN = 5;
-
-  // Retired names; a reader treats these numbers as unknown codes
-  reserved 2, 3;
-  reserved "DROP_REASON_CODE_EXPIRED", "DROP_REASON_CODE_SPONSORSHIP_EXPIRED";
+  DROP_REASON_CODE_EXPIRED_ON_CHAIN = 2;
+  DROP_REASON_CODE_EXPIRED_OFF_CHAIN = 3;
 }
 
 message PendingBundleInfo {

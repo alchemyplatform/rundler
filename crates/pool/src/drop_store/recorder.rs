@@ -12,7 +12,7 @@
 // If not, see https://www.gnu.org/licenses/.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, mpsc};
 use super::{DropStore, NotBefore};
 use crate::{
     chain::{ChainUpdate, UpdateType},
-    emit::OpPoolEvent,
+    emit::{OpPoolEvent, OpRemovalReason},
 };
 
 /// Capacity of the queue between the recorder and the store writer
@@ -42,6 +42,11 @@ const DELETE_RETRY_BATCH: usize = 100;
 /// Enough for the gap between the recorder seeing a block and the pool events that
 /// raced with it
 const RECENTLY_MINED_CAPACITY: usize = 20_000;
+
+/// After losing chain updates, how long the pool may take to catch up with the blocks
+/// the recorder missed. Until then it can still send drop events for operations
+/// those blocks mined.
+const CHAIN_LAG_QUIET_SECS: u64 = 60;
 
 #[derive(Metrics, Clone)]
 #[metrics(scope = "op_pool_drop_store")]
@@ -72,23 +77,45 @@ struct DropRecorderMetrics {
     invalidations: Counter,
 }
 
-/// Hashes of the most recently mined operations
-#[derive(Default)]
-struct RecentlyMined {
-    hashes: HashSet<B256>,
+/// The most recently inserted hashes, at most [`RECENTLY_MINED_CAPACITY`]
+struct Recent<V> {
+    entries: HashMap<B256, V>,
     order: VecDeque<B256>,
 }
 
-impl RecentlyMined {
-    fn insert(&mut self, hash: B256) {
-        if self.hashes.insert(hash) {
+impl<V> Default for Recent<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<V> Recent<V> {
+    /// Returns whether an older entry was evicted to make room
+    fn insert(&mut self, hash: B256, value: V) -> bool {
+        if self.entries.insert(hash, value).is_none() {
             self.order.push_back(hash);
         }
+        let mut evicted = false;
         while self.order.len() > RECENTLY_MINED_CAPACITY {
             if let Some(oldest) = self.order.pop_front() {
-                self.hashes.remove(&oldest);
+                self.entries.remove(&oldest);
+                evicted = true;
             }
         }
+        evicted
+    }
+
+    fn remove(&mut self, hash: &B256) -> Option<V> {
+        let value = self.entries.remove(hash)?;
+        self.order.retain(|h| h != hash);
+        Some(value)
+    }
+
+    fn contains(&self, hash: &B256) -> bool {
+        self.entries.contains_key(hash)
     }
 }
 
@@ -115,7 +142,12 @@ pub(crate) struct DropRecorder {
     store: Arc<dyn DropStore>,
     queue_capacity: usize,
     latest_block: Option<u64>,
-    recently_mined: RecentlyMined,
+    recently_mined: Recent<()>,
+    recently_unmined: Recent<()>,
+    /// Mined hash to the operation recorded as replaced by it, so the record can be
+    /// deleted if a reorg unmines the hash
+    replaced_by_mined: Recent<B256>,
+    replaced_by_mined_evicted: bool,
     not_before: NotBefore,
     // Latest `dropped_at` given to a record. Never goes back, even if the clock does.
     last_stamp: u64,
@@ -132,7 +164,10 @@ impl DropRecorder {
             store,
             queue_capacity: queue_capacity.max(1),
             latest_block: None,
-            recently_mined: RecentlyMined::default(),
+            recently_mined: Recent::default(),
+            recently_unmined: Recent::default(),
+            replaced_by_mined: Recent::default(),
+            replaced_by_mined_evicted: false,
             not_before,
             last_stamp: 0,
             metrics: DropRecorderMetrics::default(),
@@ -176,10 +211,7 @@ impl DropRecorder {
                                 self.enqueue(&tx, cmd);
                             }
                         }
-                        // may have missed a mined operation
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            self.invalidate_earlier_records();
-                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => self.handle_chain_lag(),
                         Err(broadcast::error::RecvError::Closed) => chain_updates = None,
                     },
                 }
@@ -190,23 +222,37 @@ impl DropRecorder {
         tokio::join!(listener, writer);
     }
 
-    /// Returns a delete for every operation mined by the update
+    /// Returns a delete for every operation mined by the update, and for every
+    /// operation recorded as replaced by one the update unmined
     fn handle_chain_update(&mut self, update: &ChainUpdate) -> Vec<WriteCmd> {
         if update.update_type == UpdateType::Preconfirmed {
             return vec![];
         }
         self.latest_block = Some(update.latest_block_number);
+        let mut cmds = vec![];
         for op in &update.unmined_ops {
-            self.recently_mined.hashes.remove(&op.hash);
+            self.recently_mined.remove(&op.hash);
+            self.recently_unmined.insert(op.hash, ());
+            if let Some(replaced) = self.replaced_by_mined.remove(&op.hash) {
+                cmds.push(WriteCmd::Delete(replaced));
+            } else if self.replaced_by_mined_evicted {
+                self.invalidate_earlier_records();
+            }
         }
-        update
-            .mined_ops
-            .iter()
-            .map(|op| {
-                self.recently_mined.insert(op.hash);
-                WriteCmd::Delete(op.hash)
-            })
-            .collect()
+        for op in &update.mined_ops {
+            self.recently_unmined.remove(&op.hash);
+            self.recently_mined.insert(op.hash, ());
+            cmds.push(WriteCmd::Delete(op.hash));
+        }
+        cmds
+    }
+
+    /// The missed updates may have mined or unmined any operation, and the pool may
+    /// not have processed them yet
+    fn handle_chain_lag(&mut self) {
+        let stamp = self.stamp();
+        self.not_before.set(stamp + CHAIN_LAG_QUIET_SECS);
+        self.metrics.invalidations.increment(1);
     }
 
     fn stamp(&mut self) -> u64 {
@@ -225,9 +271,17 @@ impl DropRecorder {
         match event.event {
             OpPoolEvent::RemovedOp { op_hash, reason } => {
                 let drop_reason = reason.drop_reason()?;
-                if self.recently_mined.hashes.contains(&op_hash) {
+                if self.recently_mined.contains(&op_hash) {
                     self.metrics.records_skipped_mined.increment(1);
                     return None;
+                }
+                if let OpRemovalReason::SameNonceMined { mined_hash } = reason {
+                    // a reorg the pool has not processed yet already undid it
+                    if self.recently_unmined.contains(&mined_hash) {
+                        return None;
+                    }
+                    self.replaced_by_mined_evicted |=
+                        self.replaced_by_mined.insert(mined_hash, op_hash);
                 }
                 Some(WriteCmd::Record(
                     op_hash,
@@ -668,13 +722,124 @@ mod tests {
     }
 
     #[test]
-    fn recently_mined_is_bounded() {
-        let mut recently_mined = RecentlyMined::default();
-        for i in 0..RECENTLY_MINED_CAPACITY + 10 {
-            recently_mined.insert(B256::from(U256::from(i)));
+    fn recent_is_bounded() {
+        let mut recent = Recent::default();
+        for i in 0..RECENTLY_MINED_CAPACITY {
+            assert!(!recent.insert(B256::from(U256::from(i)), ()));
         }
-        assert_eq!(recently_mined.hashes.len(), RECENTLY_MINED_CAPACITY);
-        assert!(!recently_mined.hashes.contains(&B256::ZERO));
+        assert!(recent.insert(B256::repeat_byte(0xff), ()));
+        assert_eq!(recent.entries.len(), RECENTLY_MINED_CAPACITY);
+        assert!(!recent.contains(&B256::ZERO));
+    }
+
+    /// A removed hash that is inserted again is as new as any other insert
+    #[test]
+    fn recent_remove_forgets_the_old_position() {
+        let mut recent = Recent::default();
+        let hash = B256::repeat_byte(0xff);
+        recent.insert(hash, ());
+        recent.remove(&hash);
+        for i in 0..RECENTLY_MINED_CAPACITY - 1 {
+            recent.insert(B256::from(U256::from(i)), ());
+        }
+        recent.insert(hash, ());
+        assert_eq!(recent.order.len(), RECENTLY_MINED_CAPACITY);
+        recent.insert(B256::repeat_byte(0xfe), ());
+        assert!(recent.contains(&hash));
+    }
+
+    fn same_nonce_mined(dropped: B256, mined_hash: B256) -> WithEntryPoint<OpPoolEvent> {
+        removed(dropped, OpRemovalReason::SameNonceMined { mined_hash })
+    }
+
+    fn unmined(hash: B256) -> ChainUpdate {
+        ChainUpdate {
+            unmined_ops: vec![mined_op(hash)],
+            ..Default::default()
+        }
+    }
+
+    /// The record says the replacement was mined, which a reorg makes untrue
+    #[tokio::test]
+    async fn replaced_by_mined_record_is_deleted_when_the_mined_op_is_unmined() {
+        let (mut recorder, reader) = recorder_and_reader();
+        let dropped = B256::repeat_byte(1);
+        let mined_hash = B256::repeat_byte(2);
+
+        let mut cmds = recorder.handle_chain_update(&mined(mined_hash));
+        cmds.push(
+            recorder
+                .handle_event(same_nonce_mined(dropped, mined_hash))
+                .unwrap(),
+        );
+        write(reader.store(), cmds).await;
+        assert_eq!(
+            reader.get(dropped).await.unwrap().replaced_by,
+            Some(mined_hash)
+        );
+
+        let cmds = recorder.handle_chain_update(&unmined(mined_hash));
+        assert_eq!(cmds, vec![WriteCmd::Delete(dropped)]);
+        write(reader.store(), cmds).await;
+        assert_eq!(reader.get(dropped).await, None);
+    }
+
+    /// The recorder can see the reorg before the pool's event for the block it undid
+    #[test]
+    fn replaced_by_mined_is_not_recorded_after_the_mined_op_is_unmined() {
+        let (mut recorder, _) = recorder();
+        let dropped = B256::repeat_byte(1);
+        let mined_hash = B256::repeat_byte(2);
+
+        recorder.handle_chain_update(&mined(mined_hash));
+        recorder.handle_chain_update(&unmined(mined_hash));
+        assert_eq!(
+            recorder.handle_event(same_nonce_mined(dropped, mined_hash)),
+            None
+        );
+
+        // mined again, so the reason holds
+        recorder.handle_chain_update(&mined(mined_hash));
+        assert!(
+            recorder
+                .handle_event(same_nonce_mined(dropped, mined_hash))
+                .is_some()
+        );
+    }
+
+    /// Once the index has forgotten a record, an unmined op may be one it named
+    #[tokio::test]
+    async fn unmine_after_index_eviction_invalidates_earlier_records() {
+        let (mut recorder, reader) = recorder_and_reader();
+        let dropped = B256::repeat_byte(1);
+        let mined_hash = B256::repeat_byte(2);
+        let cmd = recorder
+            .handle_event(same_nonce_mined(dropped, mined_hash))
+            .unwrap();
+        write(reader.store(), vec![cmd]).await;
+
+        recorder.replaced_by_mined.remove(&mined_hash);
+        recorder.replaced_by_mined_evicted = true;
+        assert_eq!(recorder.handle_chain_update(&unmined(mined_hash)), vec![]);
+        assert_eq!(reader.get(dropped).await, None);
+    }
+
+    /// The pool can still be behind the missed blocks, and send a drop event for an
+    /// operation one of them mined
+    #[tokio::test]
+    async fn drop_event_soon_after_chain_lag_is_not_served() {
+        let (mut recorder, reader) = recorder_and_reader();
+        let soon = B256::repeat_byte(1);
+        let later = B256::repeat_byte(2);
+
+        recorder.handle_chain_lag();
+        let soon_cmd = recorder.handle_event(expired(soon)).unwrap();
+        recorder.last_stamp += CHAIN_LAG_QUIET_SECS + 1;
+        let later_cmd = recorder.handle_event(expired(later)).unwrap();
+        write(reader.store(), vec![soon_cmd, later_cmd]).await;
+
+        assert_eq!(reader.get(soon).await, None);
+        assert!(reader.get(later).await.is_some());
     }
 
     #[tokio::test]
@@ -936,4 +1101,5 @@ mod tests {
             assert_eq!(reader.not_before().failed_deletes(10).len(), 2 - round);
         }
     }
+
 }
