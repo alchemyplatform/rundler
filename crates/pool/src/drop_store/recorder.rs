@@ -1102,4 +1102,29 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn failed_unmine_delete_withholds_replaced_record() {
+        let (mut recorder, reader, store, tx) = flaky_writer();
+        let dropped = B256::repeat_byte(1);
+        let mined_hash = B256::repeat_byte(2);
+        for cmd in recorder.handle_chain_update(&mined(mined_hash)) {
+            recorder.enqueue(&tx, cmd);
+        }
+        {
+            let cmd = recorder
+                .handle_event(same_nonce_mined(dropped, mined_hash))
+                .unwrap();
+            recorder.enqueue(&tx, cmd);
+        }
+        settle().await;
+        assert!(reader.get(dropped).await.is_some());
+
+        // the mined op is unmined and the delete of the now untrue record fails
+        for cmd in recorder.handle_chain_update(&unmined(mined_hash)) {
+            recorder.enqueue(&tx, cmd);
+        }
+        settle().await;
+        assert!(store.inner.get(dropped).await.unwrap().is_some());
+        assert_eq!(reader.get(dropped).await, None);
+    }
 }
