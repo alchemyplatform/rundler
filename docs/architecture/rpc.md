@@ -416,12 +416,12 @@ A drop is **not terminal**. It means this bundler removed the operation from its
 2. a reorg orphans the block that held such a bundle and the transaction is mined again, or
 3. the same operation was also sent to another bundler.
 
-The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown".
+The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown". With Redis, see the restart limits below.
 
 Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory, or in Redis when `--pool.drop_store_redis_uri` is set (a cluster with `--pool.drop_store_redis_cluster`). Each Redis key space must be used by one bundler's pool per chain only. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
 
 - the record expired, or, with the in-memory store, the bundler restarted or the store reached its limit of 100,000 records and evicted the oldest,
-- the store was slow or unavailable, or a delete in the store has not succeeded yet (the record is withheld until it does),
+- the store was slow or unavailable, or a delete in the store has not succeeded yet (the record is withheld until it does). A Redis outage long enough to fill the write queue, or to leave more than 10,000 deletes pending, makes the bundler stop returning every reason recorded before that moment, until it restarts,
 - the operation was mined, or was added to the mempool again, or
 - the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, because it can no longer tell which of them are out of date.
 
@@ -433,6 +433,8 @@ Known limits of a returned `dropReason`:
 - An operation resubmitted while a status request is in flight can be reported once more with its old reason.
 - Records are per bundler instance. Another instance does not know that an operation dropped here is pending there.
 - With Redis, records survive a restart but the bundler's memory of pending deletes does not. If the bundler stops before a delete reaches Redis (for example Redis was unavailable, or the process was killed with the delete still queued), an operation that was added to the mempool again, or mined, before the restart can be reported after it with its old reason, once it is no longer in the mempool and not found mined.
+- With Redis, an operation that was dropped and then mined while the bundler was stopped keeps its record when the downtime is longer than the chain history the pool replays on start (the chain spec's `chain_history_size`, 64 blocks by default). Once the mined block is outside the range the mined lookup searches, it is reported as "unknown" with its old reason. This only applies when that range is limited, by `--user_operation_event_block_distance` or by the request.
+- With Redis, records that the bundler had stopped returning because it lost track of an event are returned again after a restart.
 
 ```
 # Request

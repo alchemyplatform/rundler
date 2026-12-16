@@ -240,15 +240,15 @@ List of command line options for configuring the Pool.
   - env: _POOL_SUSPECT_RPC_BACKOFF_MAX_SECS_
 - `--pool.drop_store_redis_uri`: Redis URI (`redis://`) for the store of dropped user operation records, returned as `dropReason` by `rundler_getUserOperationStatus`. When empty, records are kept in memory and lost on restart. TLS (`rediss://`) is not supported. Treated as a secret. (default: `""`)
   - env: _POOL_DROP_STORE_REDIS_URI_
-- `--pool.drop_store_redis_cluster`: Connect to `--pool.drop_store_redis_uri` as a Redis cluster, for example through a cluster configuration endpoint. Must be set for a cluster-mode endpoint. (default: `false`)
-  - env: _POOL_DROP_STORE_REDIS_CLUSTER_
-  - One Redis key space per chain must be used by one pool only; several rundler instances must not share it.
+  - Records for a chain are keyed `rundler:<chain_id>:dropped:<uo_hash>`, and there is no option for another prefix. Each chain's records must be written by one pool only: two pools for the same chain need separate Redis databases or clusters.
   - The Redis store is best effort. In these rare cases records are not written or read until rundler restarts, and `rundler_getUserOperationStatus` returns no `dropReason`:
     - Single node: the server rejects the password (even once it is fixed).
     - Single node: the connection stays open but the server never replies.
     - Single node: the endpoint moves to a new primary while the old connection stays open. Writes fail with `READONLY`; reads still work, and records whose delete fails are not served.
     - Cluster: every known node is replaced during a slot refresh.
-- `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds, from 1 to 31536000 (default: `172800`)
+- `--pool.drop_store_redis_cluster`: Connect to `--pool.drop_store_redis_uri` as a Redis cluster, for example through a cluster configuration endpoint. Must be set for a cluster-mode endpoint. (default: `false`)
+  - env: _POOL_DROP_STORE_REDIS_CLUSTER_
+- `--pool.drop_store_ttl_secs`: How long dropped user operation records are kept, in seconds, from 1 to 31536000. With Redis, a new value applies to records written from then on; records already written keep their original expiry. (default: `172800`)
   - env: _POOL_DROP_STORE_TTL_SECS_
 
 ## Builder Options
