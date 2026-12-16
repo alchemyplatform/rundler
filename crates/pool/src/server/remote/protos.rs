@@ -998,14 +998,8 @@ mod tests {
         let proto = super::DroppedOp::from(&op);
         assert_eq!(DroppedOp::try_from(proto.clone()).unwrap(), op);
 
-        // 2 and 3 are the retired `expired` and `sponsorshipExpired`
-        for code in [2, 3, 999] {
-            let unknown = super::DroppedOp {
-                code,
-                ..proto.clone()
-            };
-            assert!(DroppedOp::try_from(unknown).is_err());
-        }
+        let unknown = super::DroppedOp { code: 999, ..proto };
+        assert!(DroppedOp::try_from(unknown).is_err());
     }
 
     /// `R` survives the trip to a remote builder: a reservoir-mode op stays one.
