@@ -34,9 +34,9 @@ use tracing::instrument;
 use crate::{
     eth::{EntryPointRouter, EthResult, EthRpcError, EventBlockOptions, ResolvedEventBlockOptions},
     types::{
-        MaxBlockRange, RpcBlockOption, RpcDelegationStatus, RpcDropReason, RpcMinedUserOperation,
-        RpcSuggestedGasFees, RpcUserOperation, RpcUserOperationGasPrice, RpcUserOperationStatus,
-        UOStatusEnum, UserOperationStatusEnum,
+        DropReasonOptIn, MaxBlockRange, RpcBlockOption, RpcDelegationStatus, RpcDropReason,
+        RpcMinedUserOperation, RpcSuggestedGasFees, RpcUserOperation, RpcUserOperationGasPrice,
+        RpcUserOperationStatus, UOStatusEnum, UserOperationStatusEnum,
     },
     utils::{self, TryIntoRundlerType},
 };
@@ -241,7 +241,12 @@ where
         };
         utils::safe_call_rpc_handler(
             "rundler_getUserOperationStatus",
-            RundlerApi::get_user_operation_status(self, uo_hash, block_options),
+            RundlerApi::get_user_operation_status(
+                self,
+                uo_hash,
+                block_options,
+                ext.get::<DropReasonOptIn>().is_some_and(|d| d.0),
+            ),
         )
         .await
     }
@@ -431,6 +436,7 @@ where
         &self,
         uo_hash: B256,
         block_options: EventBlockOptions,
+        include_drop_reason: bool,
     ) -> EthResult<RpcUserOperationStatus> {
         // Fetch pool status first to get preconf info for the mined query
         let op_status = self
@@ -520,7 +526,11 @@ where
             valid_until: None,
             valid_after: None,
             pending_bundle: None,
-            drop_reason: self.get_drop_reason(uo_hash, searched).await,
+            drop_reason: if include_drop_reason {
+                self.get_drop_reason(uo_hash, searched).await
+            } else {
+                None
+            },
         })
     }
 
@@ -917,7 +927,7 @@ mod tests {
 
     async fn status_json(api: &RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider>) -> Value {
         let status = api
-            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default())
+            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default(), true)
             .await
             .unwrap();
         serde_json::to_value(status).unwrap()
@@ -1048,7 +1058,7 @@ mod tests {
             max_block_range: None,
         };
         let status = api
-            .get_user_operation_status(B256::repeat_byte(1), options)
+            .get_user_operation_status(B256::repeat_byte(1), options, true)
             .await
             .unwrap();
         assert!(matches!(status.status, UserOperationStatusEnum::Unknown));
@@ -1167,13 +1177,39 @@ mod tests {
         pool.expect_get_dropped_op().returning(|_| Ok(None));
 
         let status = status_api(pool, None)
-            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default())
+            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default(), true)
             .await
             .unwrap();
         assert_eq!(
             serde_json::to_string(&status).unwrap(),
             r#"{"status":"unknown","receipt":null,"userOperation":null,"addedAtBlock":null,"validUntil":null,"validAfter":null,"pendingBundle":null}"#
         );
+    }
+
+    /// Without the opt-in the drop store is not queried and the response is the same
+    /// as before drop reasons existed, even when a record exists
+    #[tokio::test]
+    async fn drop_reason_needs_the_opt_in_header() {
+        const UNCHANGED: &str = r#"{"status":"unknown","receipt":null,"userOperation":null,"addedAtBlock":null,"validUntil":null,"validAfter":null,"pendingBundle":null}"#;
+        let mut off = Extensions::new();
+        off.insert(DropReasonOptIn(false));
+        let mut on = Extensions::new();
+        on.insert(DropReasonOptIn(true));
+
+        for (ext, lookups) in [(Extensions::new(), 0), (off, 0), (on, 1)] {
+            let mut pool = pool_without_op();
+            pool.expect_get_dropped_op()
+                .times(lookups)
+                .returning(|_| Ok(Some(dropped_op())));
+            let api = status_api(pool, None);
+            let status =
+                RundlerApiServer::get_user_operation_status(&api, &ext, B256::repeat_byte(1), None)
+                    .await
+                    .unwrap();
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json != UNCHANGED, lookups == 1);
+            assert_eq!(status.drop_reason.is_some(), lookups == 1);
+        }
     }
 
     #[tokio::test]

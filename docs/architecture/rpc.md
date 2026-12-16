@@ -63,6 +63,7 @@ Headers are **only honored when permissions are enabled** (`--rpc.permissions_en
 | Header                                 | Type               | Field                            |
 | -------------------------------------- | ------------------ | -------------------------------- |
 | `X-Rundler-Max-Block-Range`            | int                | — (header only, see below)       |
+| `X-Rundler-Drop-Reason`                | `true`/`false`     | — (header only, see below)       |
 | `X-Rundler-Trusted`                    | `true`/`false`     | `trusted`                        |
 | `X-Rundler-Max-Ops-In-Pool-For-Sender` | int                | `maxAllowedInPoolForSender`      |
 | `X-Rundler-Underpriced-Accept-Pct`     | int (0–100)        | `underpricedAcceptPct`           |
@@ -80,7 +81,9 @@ Parsing rules:
 
 `X-Rundler-Max-Block-Range` overrides `--user_operation_event_block_distance` for the event lookup on `eth_getUserOperationByHash`, `eth_getUserOperationReceipt`, and `rundler_getUserOperationStatus`, and also caps the `--user_operation_event_block_distance_fallback` retry window. It is lookup configuration, not a user operation permission: it has no counterpart in the positional `permissions` parameter and never affects `eth_sendUserOperation`.
 
-On `eth_sendUserOperation`, when both the permission headers and the positional `permissions` parameter are present, **the headers take precedence** (`X-Rundler-Max-Block-Range` does not count as a permission header for this purpose). The positional parameter remains supported for backwards compatibility and is deprecated in favor of the headers.
+`X-Rundler-Drop-Reason: true` opts the request in to the beta `dropReason` field on [`rundler_getUserOperationStatus`](#rundler_getuseroperationstatus). It is not a user operation permission.
+
+On `eth_sendUserOperation`, when both the permission headers and the positional `permissions` parameter are present, **the headers take precedence** (`X-Rundler-Max-Block-Range` and `X-Rundler-Drop-Reason` do not count as permission headers for this purpose). The positional parameter remains supported for backwards compatibility and is deprecated in favor of the headers.
 
 ### `debug_` Namespace
 
@@ -381,13 +384,15 @@ Response fields:
 - `validUntil`: Unix timestamp (seconds) until which the operation is valid.
 - `validAfter`: Unix timestamp (seconds) after which the operation becomes valid.
 - `pendingBundle`: Information about the pending bundle if status is "pendingBundle".
-- `dropReason`: Only on an "unknown" status, and only when this bundler has a record of dropping the operation. The field is omitted, not `null`, when there is no record, so a response without it is the same as before this field existed.
+- `dropReason`: Beta. Only when the request carries the `X-Rundler-Drop-Reason: true` header (see [per-request permissions](#per-request-permissions-http-headers)), only on an "unknown" status, and only when this bundler has a record of dropping the operation. The field is omitted, not `null`, when there is no record, so a response without it is the same as before this field existed.
 
 The `pendingBundle` object contains:
 
 - `txHash`: The transaction hash of the pending bundle.
 - `sentAtBlock`: The block number at which the bundle was sent.
 - `bundlerAddress`: The address of the bundler that sent the bundle.
+
+`dropReason` is in beta and off by default. It is returned only for a request that carries the header `X-Rundler-Drop-Reason: true`. Like the other `X-Rundler-*` headers, the header is only honored when permissions are enabled (`--rpc.permissions_enabled`); otherwise it is ignored and no `dropReason` is returned. Without the header, or with `false`, the response is the same as before this field existed and the bundler does not look for a drop record. A value other than `true` or `false` is rejected with `400 Bad Request`. Drops are recorded whether or not anyone asks, so a later request with the header can return the reason for an earlier drop.
 
 The `dropReason` object contains:
 
