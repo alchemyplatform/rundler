@@ -39,10 +39,10 @@ use rundler_provider::{
 };
 use rundler_sim::{SimulationError, SimulationResult, Simulator, ViolationError, gas};
 use rundler_types::{
-    AaErrorCode, BUNDLE_BYTE_OVERHEAD, BundleExpectedStorage, Entity, EntityInfo, EntityInfos,
-    EntityType, EntityUpdate, EntityUpdateType, EntryPointAbiVersion, EntryPointVersion,
-    ExpectedStorage, GasFees, PvgState, TIME_RANGE_BUFFER, TX_MAX_GAS_LIMIT, Timestamp,
-    UserOperation, UserOperationVariant, UserOpsPerAggregator, ValidTimeRange, ValidationRevert,
+    AaErrorCode, BUNDLE_BYTE_OVERHEAD, BundleExpectedStorage, Entity, EntityInfos, EntityType,
+    EntityUpdate, EntityUpdateType, EntryPointAbiVersion, EntryPointVersion, ExpectedStorage,
+    GasFees, PvgState, TIME_RANGE_BUFFER, TX_MAX_GAS_LIMIT, Timestamp, UserOperation,
+    UserOperationVariant, UserOpsPerAggregator, ValidTimeRange, ValidationRevert,
     aggregator::SignatureAggregatorResult,
     authorization::Eip7702Auth,
     chain::{ChainSpec, ForkActivation},
@@ -970,7 +970,7 @@ where
             .map(|(op, _)| op.op.uo.sender())
             .collect();
         let mut context = ProposalContext::<EP::UO>::new(sender_eoa);
-        let mut paymasters_to_reject = Vec::<EntityInfo>::new();
+        let starting_balances_by_paymaster = balances_by_paymaster.clone();
         let mut passed_target = false;
         let block_timestamp = Timestamp::new(block_timestamp);
         // EntryPoint v0.8 and later reject an op while `block.timestamp <= validAfter`, earlier
@@ -1000,6 +1000,20 @@ where
                             error: error.clone(),
                         },
                     ));
+                    // A deposit too low is a funding condition that pool admission rejects
+                    // without a penalty, so don't attribute it to a staked factory or sender
+                    // either
+                    if let ViolationError::Violations(violations) = &error.violation_error
+                        && let [violation] = violations.as_slice()
+                        && violation.aa_error_code() == Some(AaErrorCode::Code("AA31"))
+                        && let Some(paymaster) = op.paymaster()
+                        && starting_balances_by_paymaster
+                            .get(&paymaster)
+                            .is_some_and(|&deposit| deposit < op.max_gas_cost())
+                    {
+                        context.rejected_ops.push((op.into(), po.op.entity_infos));
+                        continue;
+                    }
                     if let SimulationError {
                         violation_error: ViolationError::Violations(violations),
                         entity_infos,
@@ -1100,6 +1114,26 @@ where
                 continue;
             }
 
+            // Reject an op the paymaster's deposit doesn't cover, as pool admission does. A
+            // top-up in the op's own validation never shows in this opening balance, so
+            // skipping the op instead could leave it queued indefinitely.
+            if let Some(paymaster) = op.paymaster()
+                && let Some(&deposit) = starting_balances_by_paymaster.get(&paymaster)
+                && deposit < op.max_gas_cost()
+            {
+                self.emit(BuilderEvent::rejected_op(
+                    self.builder_tag.clone(),
+                    op.hash(),
+                    OpRejectionReason::PaymasterDepositTooLow {
+                        paymaster,
+                        deposit,
+                        max_cost: op.max_gas_cost(),
+                    },
+                ));
+                context.rejected_ops.push((op.into(), po.op.entity_infos));
+                continue;
+            }
+
             // if the bundle is at or past target, skip op and continue to finish processing any rejections
             if passed_target {
                 self.emit(BuilderEvent::skipped_op(
@@ -1161,28 +1195,6 @@ where
                 continue;
             }
 
-            // Merge the expected storage and skip if there is a conflict or if the storage is over max
-            if let Err(e) = context
-                .bundle_expected_storage
-                .add(&simulation.expected_storage)
-            {
-                self.emit(BuilderEvent::skipped_op(
-                    self.builder_tag.clone(),
-                    op.hash(),
-                    SkipReason::ExpectedStorageConflict(e.to_string()),
-                ));
-                continue;
-            } else if context.bundle_expected_storage.inner.num_slots()
-                > self.settings.max_expected_storage_slots
-            {
-                self.emit(BuilderEvent::skipped_op(
-                    self.builder_tag.clone(),
-                    op.hash(),
-                    SkipReason::ExpectedStorageLimit,
-                ));
-                continue;
-            }
-
             if let Some(&other_sender) = simulation
                 .accessed_addresses
                 .iter()
@@ -1202,7 +1214,9 @@ where
                 continue;
             }
 
-            if let Some(paymaster) = op.paymaster() {
+            // If the ops already in the bundle leave too little of the paymaster's deposit, skip
+            // the op so it can go in a later bundle.
+            let paymaster_deposit = if let Some(paymaster) = op.paymaster() {
                 let Some(balance) = balances_by_paymaster.get_mut(&paymaster) else {
                     error!(
                         "Op had paymaster with unknown balance, but balances should have been loaded for all paymasters in bundle."
@@ -1211,14 +1225,50 @@ where
                 };
                 let max_cost = op.max_gas_cost();
                 if *balance < max_cost {
-                    info!(
-                        "Rejected paymaster {paymaster:?} because its balance {balance:?} was too low."
-                    );
-                    paymasters_to_reject.push(po.op.entity_infos.paymaster.unwrap());
+                    self.emit(BuilderEvent::skipped_op(
+                        self.builder_tag.clone(),
+                        op.hash(),
+                        SkipReason::InsufficientPaymasterDeposit {
+                            paymaster,
+                            remaining_deposit: *balance,
+                            max_cost,
+                        },
+                    ));
                     continue;
-                } else {
-                    *balance -= max_cost;
                 }
+                Some((balance, max_cost))
+            } else {
+                None
+            };
+
+            // Merge the expected storage and skip if there is a conflict or if the storage is over
+            // max. This is the last check, so a skipped op's storage is never left in the bundle.
+            if let Err(e) = context
+                .bundle_expected_storage
+                .add(&simulation.expected_storage)
+            {
+                self.emit(BuilderEvent::skipped_op(
+                    self.builder_tag.clone(),
+                    op.hash(),
+                    SkipReason::ExpectedStorageConflict(e.to_string()),
+                ));
+                continue;
+            } else if context.bundle_expected_storage.inner.num_slots()
+                > self.settings.max_expected_storage_slots
+            {
+                context
+                    .bundle_expected_storage
+                    .remove(&simulation.expected_storage);
+                self.emit(BuilderEvent::skipped_op(
+                    self.builder_tag.clone(),
+                    op.hash(),
+                    SkipReason::ExpectedStorageLimit,
+                ));
+                continue;
+            }
+
+            if let Some((balance, max_cost)) = paymaster_deposit {
+                *balance -= max_cost;
             }
 
             // check if we've passed the computation target
@@ -1233,11 +1283,6 @@ where
                 .or_default()
                 .ops_with_simulations
                 .push(OpWithSimulation::new(op.into(), simulation, &po));
-        }
-
-        for paymaster in paymasters_to_reject {
-            // No need to update aggregator signatures because we haven't computed them yet.
-            let _ = context.reject_entity(paymaster.entity, paymaster.is_staked);
         }
 
         self.compute_all_aggregator_signatures(&mut context).await;
@@ -1768,7 +1813,7 @@ where
         index: usize,
         message: String,
     ) -> anyhow::Result<()> {
-        match &message[..4] {
+        match message.get(..4).unwrap_or_default() {
             // Entrypoint error codes that we want to reject the factory for.
             // AA10 is an internal error and is ignored
             "AA13" | "AA14" | "AA15" => {
@@ -1787,6 +1832,18 @@ where
                         .is_some_and(|f| f.is_staked),
                 )
                 .await;
+            }
+            // In v0.6 the paymaster validates with the verification gas the account left. A
+            // paymaster starved of gas can still revert with a reason, and its custom errors and
+            // panics are reported the same as running out of gas, so AA33 doesn't show whether
+            // the op or the paymaster is at fault. Reject only the op, with no paymaster
+            // amendment or penalty.
+            "AA33" if self.ep_providers.entry_point().version() == EntryPointVersion::V0_6 => {
+                info!(
+                    "Rejected op because it failed during gas estimation with message {message}."
+                );
+                self.reject_index(context, index, false).await;
+                return Ok(());
             }
             // Entrypoint error codes that we want to reject the paymaster for.
             // Note: AA32 is not included as this is a time expiry error.
@@ -2679,10 +2736,13 @@ impl<UO: UserOperation> ProposalContext<UO> {
                     self.add_entity_update(stake_data.needs_stake, entity_infos)
                 }
                 SimulationViolation::UnintendedRevertWithMessage(entity_type, message, address) => {
-                    match &message[..4] {
+                    match (entity_type, message.get(..4).unwrap_or_default()) {
                         // do not penalize an entity for invalid account nonces or already deployed senders,
                         // which can occur without malicious intent from the sender or factory
-                        "AA10" | "AA25" => {}
+                        (_, "AA10" | "AA25") => {}
+                        // v0.6 AA33 doesn't show whether the op or the paymaster is at fault
+                        // (see `process_failed_op`)
+                        (EntityType::Paymaster, "AA33") => {}
                         _ => {
                             if let Some(entity_address) = address {
                                 self.add_entity_update(
@@ -2713,7 +2773,7 @@ impl<UO: UserOperation> ProposalContext<UO> {
                 }) => {
                     // [EREP-015] If user operations error derived from factory or account, paymaster opsSeen amendment is required.
                     paymaster_amendment_required |=
-                        matches!(&entry_point_reason[..3], "AA1" | "AA2");
+                        matches!(entry_point_reason.get(..3), Some("AA1" | "AA2"));
                 }
                 SimulationViolation::OutOfGas(entity) => {
                     self.add_entity_update(entity, entity_infos)
@@ -2821,7 +2881,7 @@ mod tests {
     };
     use rundler_sim::MockSimulator;
     use rundler_types::{
-        AuthorityState, BundlerSponsorship, UserOperation as UserOperationTrait,
+        AuthorityState, BundlerSponsorship, EntityInfo, UserOperation as UserOperationTrait,
         UserOperationPermissions, ValidTimeRange,
         aggregator::{
             AggregatorCosts, MockSignatureAggregator, SignatureAggregator, SignatureAggregatorError,
@@ -3045,6 +3105,7 @@ mod tests {
                 ForkActivation::Never,
                 block_timestamp.seconds_since_epoch(),
                 None,
+                vec![],
             )
             .await
             .expect("should make a bundle");
@@ -3074,12 +3135,15 @@ mod tests {
     async fn test_skips_but_not_rejects_op_accessing_another_sender() {
         let op1 = op_with_sender(address(1));
         let op2 = op_with_sender(address(2));
+        let mut op1_storage = ExpectedStorage::default();
+        op1_storage.insert(address(10), U256::ZERO, U256::from(1));
         let bundle = simple_make_bundle(vec![
             MockOp {
                 op: op1,
-                simulation_result: Box::new(|| {
+                simulation_result: Box::new(move || {
                     Ok(SimulationResult {
                         accessed_addresses: [address(1), address(2)].into(),
+                        expected_storage: op1_storage.clone(),
                         ..Default::default()
                     })
                 }),
@@ -3106,7 +3170,8 @@ mod tests {
                 ..Default::default()
             }]
         );
-        assert!(bundle.rejected_ops.is_empty())
+        assert!(bundle.rejected_ops.is_empty());
+        assert_eq!(bundle.expected_storage.num_slots(), 0);
     }
 
     /// A reservoir-mode op offered alongside other ops is skipped (and kept in the pool), never
@@ -3287,6 +3352,7 @@ mod tests {
             ForkActivation::Never,
             0,
             Some(simulation),
+            vec![],
         )
         .await
     }
@@ -3358,6 +3424,7 @@ mod tests {
             0,
             // rejected before a bundle is simulated
             None,
+            vec![],
         )
         .await
         .unwrap();
@@ -4158,6 +4225,703 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_v0_6_aa33_rejects_only_the_failing_op() {
+        for message in ["AA33 reverted (or OOG)", "AA33 reverted: not sponsored"] {
+            let paymaster = address(9);
+            let op1 = op_with_sender_paymaster(address(1), paymaster);
+            let op2 = op_with_sender_paymaster(address(2), paymaster);
+            let deposit = parse_units("1", "ether").unwrap().into();
+
+            let bundle = mock_make_bundle(
+                vec![
+                    MockOp {
+                        op: op1.clone(),
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    },
+                    MockOp {
+                        op: op2.clone(),
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    },
+                ],
+                vec![],
+                vec![
+                    HandleOpsOut::FailedOp(0, message.to_string()),
+                    HandleOpsOut::Success,
+                ],
+                vec![deposit, deposit],
+                0,
+                0,
+                false,
+                ExpectedStorage::default(),
+                false,
+                vec![],
+                None,
+                U256::MAX,
+                None,
+            )
+            .await;
+
+            assert_eq!(bundle.rejected_ops, vec![op1], "{message}");
+            assert_eq!(
+                bundle.ops_per_aggregator,
+                vec![UserOpsPerAggregator {
+                    user_ops: vec![op2],
+                    ..Default::default()
+                }],
+                "{message}"
+            );
+            assert!(bundle.entity_updates.is_empty(), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_v0_6_aa33_rejects_one_op_per_bundle_check() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster(address(1), paymaster);
+        let op2 = op_with_sender_paymaster(address(2), paymaster);
+        let op3 = op_with_sender_paymaster(address(3), paymaster);
+        let op4 = op_with_sender(address(4));
+        let deposit = parse_units("1", "ether").unwrap().into();
+        let (hash1, hash2, hash3, hash4) = (op1.hash(), op2.hash(), op3.hash(), op4.hash());
+
+        let bundle = mock_make_bundle_at(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op3.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op4.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            // op1 passed validation in the bundle, so each check fails at the next op of the
+            // same paymaster
+            vec![
+                HandleOpsOut::FailedOp(1, "AA33 reverted: paused".to_string()),
+                HandleOpsOut::FailedOp(1, "AA33 reverted (or OOG)".to_string()),
+                HandleOpsOut::Success,
+            ],
+            vec![deposit; 3],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+            vec![],
+            EntryPointVersion::V0_6,
+            ForkActivation::Never,
+            0,
+            None,
+            vec![
+                vec![hash1, hash2, hash3, hash4],
+                vec![hash1, hash3, hash4],
+                vec![hash1, hash4],
+            ],
+        )
+        .await
+        .expect("should make a bundle");
+
+        assert_eq!(bundle.rejected_ops, vec![op2, op3]);
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1, op4],
+                ..Default::default()
+            }]
+        );
+        assert!(bundle.entity_updates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_v0_7_aa33_rejects_the_paymaster() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster(address(1), paymaster);
+        let op2 = op_with_sender_paymaster(address(2), paymaster);
+        let deposit = parse_units("1", "ether").unwrap().into();
+
+        let bundle = mock_make_bundle_allow_error(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::FailedOp(0, "AA33 reverted".to_string())],
+            vec![deposit, deposit],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+            vec![],
+            // The mock is a v0.6 entry point; only the version it reports matters here
+            EntryPointVersion::V0_7,
+        )
+        .await
+        .expect("should make a bundle");
+
+        assert_eq!(bundle.rejected_ops, vec![op1, op2]);
+        assert_eq!(bundle.ops_per_aggregator, vec![]);
+        assert_eq!(
+            bundle.entity_updates,
+            vec![EntityUpdate {
+                entity: Entity::paymaster(paymaster),
+                update_type: EntityUpdateType::UnstakedInvalidation,
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_skips_only_ops_over_remaining_paymaster_deposit() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster_and_max_fee(address(1), paymaster, 1);
+        let op2 = op_with_sender_paymaster_and_max_fee(address(2), paymaster, 1);
+        let op3 = op_with_sender_paymaster_and_max_fee(address(3), paymaster, 1);
+        // Covers the first two ops
+        let deposit = op1.max_gas_cost() + op2.max_gas_cost();
+        let mut op3_storage = ExpectedStorage::default();
+        op3_storage.insert(address(10), U256::ZERO, U256::from(1));
+
+        let bundle = mock_make_bundle(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op3.clone(),
+                    simulation_result: Box::new(move || {
+                        Ok(SimulationResult {
+                            expected_storage: op3_storage.clone(),
+                            ..Default::default()
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::Success],
+            vec![deposit; 3],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1, op2],
+                ..Default::default()
+            }]
+        );
+        assert!(bundle.rejected_ops.is_empty());
+        assert!(bundle.entity_updates.is_empty());
+        assert_eq!(bundle.expected_storage.num_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rejects_only_op_over_starting_paymaster_deposit() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster_and_max_fee(address(1), paymaster, 1);
+        let op2 = op_with_sender_paymaster_and_max_fee(address(2), paymaster, 10);
+        // Covers op1 but not op2, even in an empty bundle
+        let deposit = op1.max_gas_cost() * U256::from(2);
+
+        let bundle = mock_make_bundle(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::Success],
+            vec![deposit; 2],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1],
+                ..Default::default()
+            }]
+        );
+        assert_eq!(bundle.rejected_ops, vec![op2]);
+        assert!(bundle.entity_updates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_rejects_op_over_starting_paymaster_deposit_after_target() {
+        // Target is 10M, so op1 alone reaches it
+        let op1 = op_with_sender_call_gas_limit(address(1), 10_000_000);
+        let op2 = op_with_sender_paymaster_and_max_fee(address(2), address(9), 1);
+
+        let bundle = mock_make_bundle(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::Success],
+            vec![U256::ZERO],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1],
+                ..Default::default()
+            }]
+        );
+        assert_eq!(bundle.rejected_ops, vec![op2]);
+    }
+
+    #[tokio::test]
+    async fn test_short_or_multibyte_revert_reason_rejects_only_the_failing_op() {
+        for message in ["x", "abcé"] {
+            let op1 = op_with_sender(address(1));
+            let op2 = op_with_sender(address(2));
+
+            let bundle = mock_make_bundle(
+                vec![
+                    MockOp {
+                        op: op1.clone(),
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    },
+                    MockOp {
+                        op: op2.clone(),
+                        simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                        perms: UserOperationPermissions::default(),
+                        reservoir_gas: None,
+                    },
+                ],
+                vec![],
+                vec![
+                    HandleOpsOut::FailedOp(0, message.to_string()),
+                    HandleOpsOut::Success,
+                ],
+                vec![],
+                0,
+                0,
+                false,
+                ExpectedStorage::default(),
+                false,
+                vec![],
+                None,
+                U256::MAX,
+                None,
+            )
+            .await;
+
+            assert_eq!(bundle.rejected_ops, vec![op1]);
+            assert_eq!(
+                bundle.ops_per_aggregator,
+                vec![UserOpsPerAggregator {
+                    user_ops: vec![op2],
+                    ..Default::default()
+                }]
+            );
+        }
+    }
+
+    // Two ops share a staked factory and a paymaster whose deposit covers op1 but not op2
+    fn ops_sharing_staked_factory_and_paymaster() -> (UserOperation, UserOperation, EntityInfos) {
+        let factory = address(8);
+        let paymaster = address(9);
+        let op1 = op_with_sender_factory_paymaster_and_max_fee(address(1), factory, paymaster, 1);
+        let op2 = op_with_sender_factory_paymaster_and_max_fee(address(2), factory, paymaster, 10);
+        let entity_infos = EntityInfos {
+            sender: EntityInfo::new(Entity::account(address(2)), false),
+            factory: Some(EntityInfo::new(Entity::factory(factory), true)),
+            paymaster: Some(EntityInfo::new(Entity::paymaster(paymaster), false)),
+            aggregator: None,
+        };
+        (op1, op2, entity_infos)
+    }
+
+    #[tokio::test]
+    async fn test_revalidation_aa31_rejects_only_the_underfunded_op() {
+        let (op1, op2, entity_infos) = ops_sharing_staked_factory_and_paymaster();
+        let deposit = op1.max_gas_cost() * U256::from(2);
+        let reason = "AA31 paymaster deposit too low".to_string();
+
+        // As v0.6 and later entry points report it
+        for violation in [
+            SimulationViolation::UnintendedRevertWithMessage(
+                EntityType::Paymaster,
+                reason.clone(),
+                Some(address(9)),
+            ),
+            SimulationViolation::ValidationRevert(ValidationRevert::EntryPoint(reason.clone())),
+        ] {
+            let bundle = make_bundle_with_failed_revalidation(
+                op1.clone(),
+                op2.clone(),
+                vec![violation],
+                entity_infos,
+                deposit,
+            )
+            .await;
+
+            assert_eq!(
+                bundle.ops_per_aggregator,
+                vec![UserOpsPerAggregator {
+                    user_ops: vec![op1.clone()],
+                    ..Default::default()
+                }]
+            );
+            assert_eq!(bundle.rejected_ops, vec![op2.clone()]);
+            assert!(bundle.entity_updates.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_revalidation_aa31_without_a_confirmed_shortfall_is_attributed() {
+        let (op1, op2, entity_infos) = ops_sharing_staked_factory_and_paymaster();
+        let aa31 = SimulationViolation::UnintendedRevertWithMessage(
+            EntityType::Paymaster,
+            "AA31 paymaster deposit too low".to_string(),
+            Some(address(9)),
+        );
+
+        // The deposit read shows no shortfall, or AA31 isn't the only violation
+        for (deposit, violations) in [
+            (op2.max_gas_cost(), vec![aa31.clone()]),
+            (
+                op1.max_gas_cost() * U256::from(2),
+                vec![
+                    aa31.clone(),
+                    SimulationViolation::OutOfGas(Entity::account(address(2))),
+                ],
+            ),
+        ] {
+            let bundle = make_bundle_with_failed_revalidation(
+                op1.clone(),
+                op2.clone(),
+                violations,
+                entity_infos,
+                deposit,
+            )
+            .await;
+
+            assert_eq!(
+                bundle.ops_per_aggregator,
+                vec![UserOpsPerAggregator {
+                    user_ops: vec![op1.clone()],
+                    ..Default::default()
+                }]
+            );
+            assert_eq!(bundle.rejected_ops, vec![op2.clone()]);
+            let mut entity_updates = bundle.entity_updates;
+            entity_updates.sort_by_key(|update| update.entity.address);
+            assert_eq!(
+                entity_updates,
+                vec![
+                    EntityUpdate {
+                        entity: Entity::factory(address(8)),
+                        update_type: EntityUpdateType::StakedInvalidation,
+                        ..Default::default()
+                    },
+                    EntityUpdate {
+                        entity: Entity::paymaster(address(9)),
+                        update_type: EntityUpdateType::PaymasterOpsSeenDecrement,
+                        value: Some(1),
+                    },
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_v0_6_revalidation_aa33_does_not_invalidate_the_paymaster() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster(address(1), paymaster);
+        let op2 = op_with_sender_paymaster(address(2), paymaster);
+        let deposit = parse_units("1", "ether").unwrap().into();
+
+        for sender_is_staked in [false, true] {
+            let entity_infos = EntityInfos {
+                sender: EntityInfo::new(Entity::account(address(2)), sender_is_staked),
+                factory: None,
+                paymaster: Some(EntityInfo::new(Entity::paymaster(paymaster), false)),
+                aggregator: None,
+            };
+
+            let bundle = make_bundle_with_failed_revalidation(
+                op1.clone(),
+                op2.clone(),
+                vec![SimulationViolation::UnintendedRevertWithMessage(
+                    EntityType::Paymaster,
+                    "AA33 reverted (or OOG)".to_string(),
+                    Some(paymaster),
+                )],
+                entity_infos,
+                deposit,
+            )
+            .await;
+
+            assert_eq!(
+                bundle.ops_per_aggregator,
+                vec![UserOpsPerAggregator {
+                    user_ops: vec![op1.clone()],
+                    ..Default::default()
+                }]
+            );
+            assert_eq!(bundle.rejected_ops, vec![op2.clone()]);
+            let mut entity_updates = bundle.entity_updates;
+            entity_updates.sort_by_key(|update| update.entity.address);
+            // [EREP-030] still attributes the failure to a staked sender
+            let expected = if sender_is_staked {
+                vec![
+                    EntityUpdate {
+                        entity: Entity::account(address(2)),
+                        update_type: EntityUpdateType::StakedInvalidation,
+                        ..Default::default()
+                    },
+                    EntityUpdate {
+                        entity: Entity::paymaster(paymaster),
+                        update_type: EntityUpdateType::PaymasterOpsSeenDecrement,
+                        value: Some(1),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            assert_eq!(entity_updates, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_short_or_multibyte_revalidation_reason_keeps_its_attribution() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster(address(1), paymaster);
+        let op2 = op_with_sender_paymaster(address(2), paymaster);
+        let deposit = parse_units("1", "ether").unwrap().into();
+        let entity_infos = EntityInfos {
+            sender: EntityInfo::new(Entity::account(address(2)), false),
+            factory: None,
+            paymaster: Some(EntityInfo::new(Entity::paymaster(paymaster), false)),
+            aggregator: None,
+        };
+
+        for message in ["x", "AA€"] {
+            // An unrecognized revert still invalidates the entity it came from
+            let bundle = make_bundle_with_failed_revalidation(
+                op1.clone(),
+                op2.clone(),
+                vec![SimulationViolation::UnintendedRevertWithMessage(
+                    EntityType::Paymaster,
+                    message.to_string(),
+                    Some(paymaster),
+                )],
+                entity_infos,
+                deposit,
+            )
+            .await;
+            assert_eq!(bundle.rejected_ops, vec![op2.clone()], "{message}");
+            assert_eq!(
+                bundle.entity_updates,
+                vec![EntityUpdate {
+                    entity: Entity::paymaster(paymaster),
+                    update_type: EntityUpdateType::UnstakedInvalidation,
+                    ..Default::default()
+                }],
+                "{message}"
+            );
+
+            // and an operation revert without an AA1 or AA2 code earns no paymaster amendment
+            let bundle = make_bundle_with_failed_revalidation(
+                op1.clone(),
+                op2.clone(),
+                vec![SimulationViolation::ValidationRevert(
+                    ValidationRevert::Operation {
+                        entry_point_reason: message.to_string(),
+                        inner_revert_data: Bytes::new(),
+                        inner_revert_reason: None,
+                    },
+                )],
+                entity_infos,
+                deposit,
+            )
+            .await;
+            assert_eq!(bundle.rejected_ops, vec![op2.clone()], "{message}");
+            assert!(bundle.entity_updates.is_empty(), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_skipped_op_uses_no_paymaster_deposit_or_expected_storage() {
+        let paymaster = address(9);
+        let op1 = op_with_sender_paymaster_and_max_fee(address(1), paymaster, 1);
+        let op2 = op_with_sender_paymaster_and_max_fee(address(2), paymaster, 1);
+        let op3 = op_with_sender_paymaster_and_max_fee(address(3), paymaster, 1);
+        // Covers op1 and op3, so op3 only fits if skipping op2 left the deposit unchanged
+        let deposit = op1.max_gas_cost() + op3.max_gas_cost();
+        let mut op1_storage = ExpectedStorage::default();
+        op1_storage.insert(address(10), U256::ZERO, U256::from(1));
+        for slot in 1..MAX_EXPECTED_STORAGE_SLOTS {
+            op1_storage.insert(address(11), U256::from(slot), U256::ZERO);
+        }
+        // Shares a slot with op1 and adds one, going over the slot limit
+        let mut op2_storage = ExpectedStorage::default();
+        op2_storage.insert(address(10), U256::ZERO, U256::from(1));
+        op2_storage.insert(address(12), U256::ZERO, U256::ZERO);
+        let expected_storage = op1_storage.0.clone();
+
+        let bundle = mock_make_bundle(
+            vec![
+                MockOp {
+                    op: op1.clone(),
+                    simulation_result: Box::new(move || {
+                        Ok(SimulationResult {
+                            expected_storage: op1_storage.clone(),
+                            ..Default::default()
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2.clone(),
+                    simulation_result: Box::new(move || {
+                        Ok(SimulationResult {
+                            expected_storage: op2_storage.clone(),
+                            ..Default::default()
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op3.clone(),
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::Success],
+            vec![deposit; 3],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            bundle.ops_per_aggregator,
+            vec![UserOpsPerAggregator {
+                user_ops: vec![op1, op3],
+                ..Default::default()
+            }]
+        );
+        assert!(bundle.rejected_ops.is_empty());
+        assert_eq!(bundle.expected_storage.0, expected_storage);
+    }
+
+    #[tokio::test]
     async fn test_single_op_v0_7_bundle_runs_handle_ops() {
         // A bundle of one v0.7+ op is checked with handleOps before it is sent, like any other.
         // The op's simulation leaves the entry point's final checks of its validation data to
@@ -4915,6 +5679,7 @@ mod tests {
                     activation,
                     block_timestamp,
                     None,
+                    vec![],
                 )
                 .await
                 .unwrap()
@@ -4999,6 +5764,7 @@ mod tests {
                 activation,
                 ACTIVATION - 1,
                 None,
+                vec![],
             )
             .await
         };
@@ -5395,6 +6161,7 @@ mod tests {
                 ForkActivation::Genesis,
                 0,
                 None,
+                vec![],
             )
             .await
             .unwrap()
@@ -6097,6 +6864,10 @@ mod tests {
                 user_ops: vec![op0],
                 ..Default::default()
             }]
+        );
+        assert_eq!(
+            bundle.expected_storage.num_slots(),
+            MAX_EXPECTED_STORAGE_SLOTS
         );
     }
 
@@ -7185,6 +7956,51 @@ mod tests {
         .expect("should make a bundle")
     }
 
+    // Make a bundle of `op1`, which passes revalidation, and `op2`, which fails it with
+    // `violations`. Each op's paymaster deposit read returns `deposit`.
+    async fn make_bundle_with_failed_revalidation(
+        op1: UserOperation,
+        op2: UserOperation,
+        violations: Vec<SimulationViolation>,
+        entity_infos: EntityInfos,
+        deposit: U256,
+    ) -> Bundle<UserOperation> {
+        mock_make_bundle(
+            vec![
+                MockOp {
+                    op: op1,
+                    simulation_result: Box::new(|| Ok(SimulationResult::default())),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+                MockOp {
+                    op: op2,
+                    simulation_result: Box::new(move || {
+                        Err(SimulationError {
+                            violation_error: ViolationError::Violations(violations.clone()),
+                            entity_infos: Some(entity_infos),
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                    reservoir_gas: None,
+                },
+            ],
+            vec![],
+            vec![HandleOpsOut::Success],
+            vec![deposit; 2],
+            0,
+            0,
+            false,
+            ExpectedStorage::default(),
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn mock_make_bundle_allow_error(
         mock_ops: Vec<MockOp>,
@@ -7222,6 +8038,7 @@ mod tests {
             ForkActivation::Never,
             0,
             None,
+            vec![],
         )
         .await
     }
@@ -7246,6 +8063,9 @@ mod tests {
         glamsterdam_activation: ForkActivation,
         block_timestamp: u64,
         reservoir_simulation: Option<ReservoirSimulation>,
+        // The hashes of the ops each bundle check should send, if given. Each result in
+        // `mock_handle_ops_call_results` is then used exactly once.
+        expected_handle_ops_bundles: Vec<Vec<B256>>,
     ) -> BundleProposerResult<Bundle<UserOperation>> {
         let mut chain_spec = ChainSpec {
             da_pre_verification_gas: da_gas_tracking_enabled,
@@ -7314,12 +8134,37 @@ mod tests {
         entry_point
             .expect_address()
             .return_const(chain_spec.entry_point_address_v0_6);
-        for call_res in mock_handle_ops_call_results {
-            entry_point
-                .expect_call_handle_ops()
-                .times(..=1)
-                .withf(move |_, &b, _, _, &p, _| b == sender_eoa && p == proxy_address)
-                .return_once(|_, _, _, _, _, _| Ok(call_res));
+        if expected_handle_ops_bundles.is_empty() {
+            for call_res in mock_handle_ops_call_results {
+                entry_point
+                    .expect_call_handle_ops()
+                    .times(..=1)
+                    .withf(move |_, &b, _, _, &p, _| b == sender_eoa && p == proxy_address)
+                    .return_once(|_, _, _, _, _, _| Ok(call_res));
+            }
+        } else {
+            assert_eq!(
+                expected_handle_ops_bundles.len(),
+                mock_handle_ops_call_results.len()
+            );
+            for (call_res, expected) in mock_handle_ops_call_results
+                .into_iter()
+                .zip(expected_handle_ops_bundles)
+            {
+                entry_point
+                    .expect_call_handle_ops()
+                    .times(1)
+                    .withf(move |ops, &b, _, _, &p, _| {
+                        b == sender_eoa
+                            && p == proxy_address
+                            && ops
+                                .iter()
+                                .flat_map(|group| &group.user_ops)
+                                .map(|op| op.hash())
+                                .eq(expected.iter().copied())
+                    })
+                    .return_once(|_, _, _, _, _, _| Ok(call_res));
+            }
         }
         for deposit in mock_paymaster_deposits {
             entry_point
@@ -7597,6 +8442,20 @@ mod tests {
         })
     }
 
+    fn op_with_sender_paymaster_and_max_fee(
+        sender: Address,
+        paymaster: Address,
+        max_fee_per_gas: u128,
+    ) -> UserOperation {
+        op_from_required(UserOperationRequiredFields {
+            sender,
+            paymaster_and_data: paymaster.to_vec().into(),
+            pre_verification_gas: DEFAULT_PVG,
+            max_fee_per_gas,
+            ..Default::default()
+        })
+    }
+
     fn op_with_sender_factory(sender: Address, factory: Address) -> UserOperation {
         op_from_required(UserOperationRequiredFields {
             sender,
@@ -7630,6 +8489,22 @@ mod tests {
             init_code: factory.to_vec().into(),
             paymaster_and_data: paymaster.to_vec().into(),
             pre_verification_gas: DEFAULT_PVG,
+            ..Default::default()
+        })
+    }
+
+    fn op_with_sender_factory_paymaster_and_max_fee(
+        sender: Address,
+        factory: Address,
+        paymaster: Address,
+        max_fee_per_gas: u128,
+    ) -> UserOperation {
+        op_from_required(UserOperationRequiredFields {
+            sender,
+            init_code: factory.to_vec().into(),
+            paymaster_and_data: paymaster.to_vec().into(),
+            pre_verification_gas: DEFAULT_PVG,
+            max_fee_per_gas,
             ..Default::default()
         })
     }
