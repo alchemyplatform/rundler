@@ -169,6 +169,19 @@ mod tests {
             code: DropReasonCode::Replaced,
             message: Some("replaced by an operation with higher fees".to_string()),
             replaced_by: Some(B256::random()),
+            expired_at: None,
+            entry_point: Address::random(),
+            dropped_at: 1_700_000_000,
+            dropped_at_block: Some(123),
+        }
+    }
+
+    fn expired_op() -> DroppedOp {
+        DroppedOp {
+            code: DropReasonCode::ExpiredOnChain,
+            message: Some("valid time range ended at unix time 1699999990".to_string()),
+            replaced_by: None,
+            expired_at: Some(1_699_999_990),
             entry_point: Address::random(),
             dropped_at: 1_700_000_000,
             dropped_at_block: Some(123),
@@ -177,14 +190,32 @@ mod tests {
 
     #[test]
     fn unknown_code_is_no_record() {
-        let op = dropped_op();
-        let json = serde_json::to_string(&op).unwrap();
-        assert_eq!(parse_record(B256::ZERO, &json), Some(op));
-        for code in ["other", "rejected", "poolFull"] {
-            let unknown = json.replace("\"replaced\"", &format!("\"{code}\""));
-            assert_ne!(unknown, json);
-            assert_eq!(parse_record(B256::ZERO, &unknown), None);
+        for op in [dropped_op(), expired_op()] {
+            let json = serde_json::to_string(&op).unwrap();
+            assert_eq!(parse_record(B256::ZERO, &json), Some(op));
         }
+        assert!(
+            serde_json::to_string(&expired_op())
+                .unwrap()
+                .contains("\"expiredAt\":1699999990")
+        );
+
+        // old codes, including the expiry codes written by earlier builds
+        let json = serde_json::to_string(&expired_op()).unwrap();
+        for code in [
+            "expired",
+            "sponsorshipExpired",
+            "other",
+            "rejected",
+            "poolFull",
+        ] {
+            let unknown = json.replace("\"expiredOnChain\"", &format!("\"{code}\""));
+            assert_ne!(unknown, json);
+            assert_eq!(parse_record(B256::ZERO, &unknown), None, "{code}");
+        }
+        // a record in the format of an earlier build, without `expiredAt`
+        let old = r#"{"code":"expired","message":"valid time range ended","entryPoint":"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","droppedAt":1700000000}"#;
+        assert_eq!(parse_record(B256::ZERO, old), None);
         assert_eq!(parse_record(B256::ZERO, "not json"), None);
     }
 
@@ -267,10 +298,15 @@ mod tests {
             store.delete(hash).await.unwrap();
             assert_eq!(store.get(hash).await.unwrap(), None);
 
-            // a record from a version with other codes reads as no record
-            let unknown = serde_json::to_string(&dropped_op())
+            // an expiry record keeps `expiredAt`
+            let expired = expired_op();
+            store.record(hash, expired.clone()).await.unwrap();
+            assert_eq!(store.get(hash).await.unwrap(), Some(expired));
+
+            // a record from an earlier build with the old `expired` code reads as no record
+            let unknown = serde_json::to_string(&expired_op())
                 .unwrap()
-                .replace("\"replaced\"", "\"other\"");
+                .replace("\"expiredOnChain\"", "\"expired\"");
             let _: () = store
                 .query(
                     redis::cmd("SET")
