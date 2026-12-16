@@ -292,16 +292,7 @@ impl DropRecorder {
                     None => break,
                 },
                 _ = retry.tick() => {
-                    for hash in not_before.failed_deletes(DELETE_RETRY_BATCH) {
-                        if !rx.is_empty() {
-                            break;
-                        }
-                        let ok = Self::delete(&*store, hash, &metrics).await;
-                        not_before.delete_done(hash, false, ok);
-                        if !ok {
-                            break;
-                        }
-                    }
+                    Self::retry_failed_deletes(&*store, &not_before, &metrics, || !rx.is_empty()).await;
                     continue;
                 }
             };
@@ -320,6 +311,30 @@ impl DropRecorder {
                     let ok = Self::delete(&*store, hash, &metrics).await;
                     not_before.delete_done(hash, true, ok);
                 }
+            }
+        }
+    }
+
+    /// Retries failed deletes until one fails: always one, and more only while
+    /// no new writes are queued, so retries neither starve nor hold up new records
+    async fn retry_failed_deletes(
+        store: &dyn DropStore,
+        not_before: &NotBefore,
+        metrics: &DropRecorderMetrics,
+        writes_queued: impl Fn() -> bool,
+    ) {
+        for (i, hash) in not_before
+            .failed_deletes(DELETE_RETRY_BATCH)
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 && writes_queued() {
+                break;
+            }
+            let ok = Self::delete(store, hash, metrics).await;
+            not_before.delete_done(hash, false, ok);
+            if !ok {
+                break;
             }
         }
     }
@@ -801,7 +816,15 @@ mod tests {
         store.fail_deletes.store(false, Ordering::Relaxed);
         tokio::time::sleep(DELETE_RETRY_INTERVAL * 2).await;
         assert_eq!(store.inner.get(hash).await.unwrap(), None);
-        assert!(reader.not_before().1.lock().is_empty());
+        reader.not_before().end_grace();
+        assert!(
+            reader
+                .not_before()
+                .1
+                .lock()
+                .values()
+                .all(|p| !p.withholds())
+        );
     }
 
     #[tokio::test]
@@ -834,6 +857,7 @@ mod tests {
         .await
         .unwrap();
         settle().await;
+        reader.not_before().end_grace();
         assert_eq!(
             reader.get(hash).await.unwrap().code,
             DropReasonCode::Replaced
@@ -889,5 +913,27 @@ mod tests {
         settle().await;
         assert!(store.inner.get(hash).await.unwrap().is_some());
         assert_eq!(reader.get(hash).await, None);
+    }
+
+    #[tokio::test]
+    async fn failed_deletes_are_retried_under_load() {
+        let (mut recorder, reader, store, tx) = flaky_writer();
+        let hashes = [B256::repeat_byte(1), B256::repeat_byte(2)];
+        for hash in hashes {
+            let cmd = recorder.handle_event(expired(hash)).unwrap();
+            recorder.enqueue(&tx, cmd);
+            recorder.enqueue(&tx, WriteCmd::Delete(hash));
+        }
+        settle().await;
+        store.fail_deletes.store(false, Ordering::Relaxed);
+
+        // new writes are always queued: one retry per round still happens
+        let metrics = DropRecorderMetrics::default();
+        let store: Arc<dyn DropStore> = store;
+        for round in 1..=2 {
+            DropRecorder::retry_failed_deletes(&*store, reader.not_before(), &metrics, || true)
+                .await;
+            assert_eq!(reader.not_before().failed_deletes(10).len(), 2 - round);
+        }
     }
 }

@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::B256;
@@ -104,6 +104,10 @@ fn validate_ttl(ttl: Duration) -> anyhow::Result<()> {
 /// Maximum number of hashes withheld while their delete is pending
 pub(crate) const MAX_WITHHELD: usize = 10_000;
 
+/// How long a hash stays withheld after its delete succeeds, so a read that
+/// started before the delete cannot serve the old record. Longer than any read.
+const RELEASE_GRACE: Duration = Duration::from_secs(1);
+
 /// A hash withheld from readers until its record is deleted or replaced
 #[derive(Debug, Default)]
 struct PendingDelete {
@@ -111,6 +115,22 @@ struct PendingDelete {
     queued: u32,
     /// the last attempted delete failed and needs a retry
     failed: bool,
+    /// when the record was deleted or replaced
+    released_at: Option<Instant>,
+}
+
+impl PendingDelete {
+    fn withholds(&self) -> bool {
+        self.released_at
+            .is_none_or(|released| released.elapsed() < RELEASE_GRACE)
+    }
+
+    fn release(&mut self) {
+        self.failed = false;
+        if self.queued == 0 {
+            self.released_at = Some(Instant::now());
+        }
+    }
 }
 
 /// Records that are not served: those made at or before a unix time, set by the
@@ -129,9 +149,14 @@ impl NotBefore {
     pub(crate) fn withhold(&self, hash: B256) -> bool {
         let mut withheld = self.1.lock();
         if withheld.len() >= MAX_WITHHELD && !withheld.contains_key(&hash) {
-            return false;
+            withheld.retain(|_, pending| pending.withholds());
+            if withheld.len() >= MAX_WITHHELD {
+                return false;
+            }
         }
-        withheld.entry(hash).or_default().queued += 1;
+        let pending = withheld.entry(hash).or_default();
+        pending.queued += 1;
+        pending.released_at = None;
         true
     }
 
@@ -144,18 +169,18 @@ impl NotBefore {
         if queued {
             pending.queued = pending.queued.saturating_sub(1);
         }
-        pending.failed = !ok;
-        if pending.queued == 0 && !pending.failed {
-            withheld.remove(&hash);
+        if ok {
+            pending.release();
+        } else {
+            pending.failed = true;
         }
     }
 
     /// A new record replaces the one a failed delete was for, unless another
     /// delete for the hash is still queued behind it
     pub(crate) fn record_written(&self, hash: B256) {
-        let mut withheld = self.1.lock();
-        if withheld.get(&hash).is_some_and(|p| p.queued == 0) {
-            withheld.remove(&hash);
+        if let Some(pending) = self.1.lock().get_mut(&hash) {
+            pending.release();
         }
     }
 
@@ -173,8 +198,23 @@ impl NotBefore {
             .choose_multiple(&mut rand::thread_rng(), max)
     }
 
+    /// Ends the grace period of every released hash
+    #[cfg(test)]
+    pub(crate) fn end_grace(&self) {
+        for pending in self.1.lock().values_mut() {
+            if pending.released_at.is_some() {
+                pending.released_at = Some(Instant::now() - RELEASE_GRACE);
+            }
+        }
+    }
+
     fn allows(&self, hash: B256, op: &DroppedOp) -> bool {
-        op.dropped_at > self.0.load(Ordering::Relaxed) && !self.1.lock().contains_key(&hash)
+        op.dropped_at > self.0.load(Ordering::Relaxed)
+            && !self
+                .1
+                .lock()
+                .get(&hash)
+                .is_some_and(PendingDelete::withholds)
     }
 }
 
@@ -322,5 +362,57 @@ mod tests {
     async fn reader_error_as_miss() {
         let reader = DropStoreReader::new(Arc::new(FailingStore), DROP_STORE_READ_TIMEOUT);
         assert_eq!(reader.get(B256::ZERO).await, None);
+    }
+
+    /// Returns a record once `gate` is notified
+    struct GatedStore {
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl DropStore for GatedStore {
+        async fn record(&self, _hash: B256, _op: DroppedOp) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get(&self, _hash: B256) -> anyhow::Result<Option<DroppedOp>> {
+            self.gate.notified().await;
+            Ok(Some(DroppedOp {
+                code: DropReasonCode::Replaced,
+                message: None,
+                replaced_by: None,
+                expired_at: None,
+                entry_point: Address::ZERO,
+                dropped_at: 1,
+                dropped_at_block: None,
+            }))
+        }
+        async fn delete(&self, _hash: B256) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn read_racing_a_delete_is_not_served() {
+        let store = Arc::new(GatedStore {
+            gate: tokio::sync::Notify::new(),
+        });
+        let reader = DropStoreReader::new(store.clone(), Duration::from_secs(5));
+        let hash = B256::repeat_byte(1);
+        reader.not_before().withhold(hash);
+
+        let read = tokio::spawn({
+            let reader = reader.clone();
+            async move { reader.get(hash).await }
+        });
+        tokio::task::yield_now().await;
+        // the delete completes while the read, which saw the old record, is in flight
+        reader.not_before().delete_done(hash, true, true);
+        store.gate.notify_one();
+        assert_eq!(read.await.unwrap(), None);
+
+        // once the grace period ends, the hash is served again
+        reader.not_before().end_grace();
+        store.gate.notify_one();
+        assert!(reader.get(hash).await.is_some());
     }
 }
