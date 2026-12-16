@@ -11,13 +11,14 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::B256;
 use anyhow::Context;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use redis::{
-    Client, Cmd, FromRedisValue, IntoConnectionInfo,
+    Client, Cmd, FromRedisValue, IntoConnectionInfo, RedisError,
     aio::{ConnectionManager, ConnectionManagerConfig},
     cluster::{ClusterClient, ClusterConfig},
     cluster_async::ClusterConnection,
@@ -28,8 +29,11 @@ use rundler_types::pool::DroppedOp;
 use super::{DropStore, validate_ttl};
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(1);
-/// Shorter than the recorder's write timeout, so a slow command fails here first
+/// Bounds each reply; for a cluster, also the command with all its retries.
+/// Waiting for a connection is bounded by the recorder's and reader's timeouts.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Minimum time between warnings about failing commands
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// Connection attempts per reconnect. A failed reconnect is retried on the next command.
 const RECONNECT_RETRIES: usize = 1;
 const CLUSTER_RETRIES: u32 = 1;
@@ -50,6 +54,7 @@ const CLUSTER_RETRIES: u32 = 1;
 /// Keys are `rundler:<chain_id>:dropped:<uo_hash>`, written with `SET ... EX <ttl>`.
 pub struct RedisDropStore {
     conn: Connection,
+    last_warning: Mutex<Option<Instant>>,
     chain_id: u64,
     ttl_secs: u64,
 }
@@ -71,6 +76,9 @@ impl RedisDropStore {
         let conn = if cluster {
             let client = ClusterClient::builder([info])
                 .retries(CLUSTER_RETRIES)
+                .connection_timeout(CONNECTION_TIMEOUT)
+                // also sets the overall timeout, which `ClusterConfig` does not
+                .response_timeout(RESPONSE_TIMEOUT)
                 .tcp_settings(tcp_settings())
                 .build()
                 .context("invalid drop store redis cluster config")?;
@@ -91,6 +99,7 @@ impl RedisDropStore {
         };
         Ok(Self {
             conn,
+            last_warning: Mutex::new(None),
             chain_id,
             ttl_secs: ttl.as_secs(),
         })
@@ -105,7 +114,21 @@ impl RedisDropStore {
             Connection::Single(mut conn) => cmd.query_async(&mut conn).await,
             Connection::Cluster(mut conn) => cmd.query_async(&mut conn).await,
         };
+        if let Err(error) = &result {
+            self.warn_failure(error);
+        }
         Ok(result?)
+    }
+
+    fn warn_failure(&self, error: &RedisError) {
+        let mut last_warning = self.last_warning.lock();
+        if last_warning.is_some_and(|last| last.elapsed() < WARN_INTERVAL) {
+            return;
+        }
+        *last_warning = Some(Instant::now());
+        tracing::warn!(
+            "drop store redis command failed: {error}. Drop reasons are not recorded or served while this lasts. Check --pool.drop_store_redis_uri, and that --pool.drop_store_redis_cluster matches the endpoint (cluster or single node)."
+        );
     }
 }
 
@@ -250,6 +273,37 @@ mod tests {
         let uri = "redis://127.0.0.1:6379";
         assert!(RedisDropStore::new(uri, false, 1, Duration::from_millis(500)).is_err());
         assert!(RedisDropStore::new(uri, true, 1, Duration::ZERO).is_err());
+    }
+
+    /// A server that accepts connections and reads requests but never replies
+    async fn silent_server() -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn silent_cluster_command_is_bounded() {
+        let (port, server) = silent_server().await;
+        let uri = format!("redis://127.0.0.1:{port}");
+        let store = RedisDropStore::new(&uri, true, 1, Duration::from_secs(60)).unwrap();
+        // the response timeout bounds the command with its retries, not each attempt
+        let bound = RESPONSE_TIMEOUT + Duration::from_millis(600);
+        let result = tokio::time::timeout(bound, store.get(B256::ZERO)).await;
+        assert!(
+            result
+                .expect("should give up within the response timeout")
+                .is_err()
+        );
+        server.abort();
     }
 
     #[tokio::test]
