@@ -15,7 +15,7 @@ use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use alloy_primitives::Address;
 use clap::Args;
-use rundler_pool::{LocalPoolBuilder, PoolConfig, PoolTask, PoolTaskArgs};
+use rundler_pool::{LocalPoolBuilder, PoolConfig, PoolTask, PoolTaskArgs, new_drop_store};
 use rundler_provider::Providers;
 use rundler_sim::MempoolConfigs;
 use rundler_task::TaskSpawnerExt;
@@ -253,9 +253,27 @@ pub struct PoolArgs {
         default_value = "600"
     )]
     pub suspect_rpc_backoff_max_secs: u64,
+
+    /// How long dropped user operation records, which
+    /// `rundler_getUserOperationStatus` returns as `dropReason`, are kept in
+    /// memory, in seconds. Records are lost on restart.
+    #[arg(
+        long = "pool.drop_store_ttl_secs",
+        name = "pool.drop_store_ttl_secs",
+        env = "POOL_DROP_STORE_TTL_SECS",
+        default_value = "172800",
+        value_parser = clap::value_parser!(u64).range(1..=31_536_000)
+    )]
+    pub drop_store_ttl_secs: u64,
 }
 
 impl PoolArgs {
+    /// Creates the local pool builder, with the drop store configured by these arguments
+    pub fn local_pool_builder(&self) -> anyhow::Result<LocalPoolBuilder> {
+        let drop_store = new_drop_store(Duration::from_secs(self.drop_store_ttl_secs))?;
+        Ok(LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY).with_drop_store(drop_store))
+    }
+
     /// Convert the CLI arguments into the arguments for the OP Pool combining
     /// common and op pool specific arguments.
     pub async fn to_args(
@@ -385,7 +403,7 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
     PoolTask::new(
         task_args,
         event_sender,
-        LocalPoolBuilder::new(BLOCK_CHANNEL_CAPACITY),
+        pool_args.local_pool_builder()?,
         providers,
     )
     .spawn(task_spawner)

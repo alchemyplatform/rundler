@@ -25,7 +25,7 @@ use rundler_types::{
     EntityUpdate, UserOperationId, UserOperationPermissions, UserOperationVariant,
     chain::ChainSpec,
     pool::{
-        BundleOutcome, NewHead, PaymasterMetadata, Pool, PoolError, PoolOperation,
+        BundleOutcome, DroppedOp, NewHead, PaymasterMetadata, Pool, PoolError, PoolOperation,
         PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation, ReputationStatus,
         StakeStatus,
     },
@@ -774,6 +774,34 @@ impl Pool for RemotePoolClient {
                 })
                 .transpose(),
             Some(protos::get_op_status_response::Result::Failure(f)) => Err(f.try_into()?),
+            None => Err(PoolError::Other(anyhow::anyhow!(
+                "should have received result from op pool"
+            )))?,
+        }
+    }
+
+    async fn get_dropped_op(&self, hash: B256) -> PoolResult<Option<DroppedOp>> {
+        let res = self
+            .op_pool_client
+            .clone()
+            .get_dropped_op(protos::GetDroppedOpRequest {
+                hash: hash.to_proto_bytes(),
+            })
+            .await
+            .map_err(anyhow::Error::from)?
+            .into_inner()
+            .result;
+
+        match res {
+            Some(protos::get_dropped_op_response::Result::Success(s)) => s
+                .dropped_op
+                .map(|op| {
+                    DroppedOp::try_from(op)
+                        .context("should convert proto dropped op")
+                        .map_err(PoolError::from)
+                })
+                .transpose(),
+            Some(protos::get_dropped_op_response::Result::Failure(f)) => Err(f.try_into()?),
             None => Err(PoolError::Other(anyhow::anyhow!(
                 "should have received result from op pool"
             )))?,

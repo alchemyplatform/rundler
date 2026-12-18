@@ -30,6 +30,7 @@ use rundler_types::{
     },
     pool::{
         AddressUpdate as PoolAddressUpdate, BundleOutcome as RundlerBundleOutcome,
+        DropReasonCode as RundlerDropReasonCode, DroppedOp as RundlerDroppedOp,
         NewHead as PoolNewHead, PaymasterMetadata as PoolPaymasterMetadata,
         PendingBundleInfo as RundlerPendingBundleInfo, PoolOperation,
         PoolOperationStatus as RundlerPoolOperationStatus,
@@ -814,6 +815,64 @@ impl TryFrom<BundleOutcome> for RundlerBundleOutcome {
     }
 }
 
+impl From<RundlerDropReasonCode> for DropReasonCode {
+    fn from(code: RundlerDropReasonCode) -> Self {
+        match code {
+            RundlerDropReasonCode::Replaced => DropReasonCode::Replaced,
+            RundlerDropReasonCode::ExpiredOnChain => DropReasonCode::ExpiredOnChain,
+            RundlerDropReasonCode::ExpiredOffChain => DropReasonCode::ExpiredOffChain,
+        }
+    }
+}
+
+impl TryFrom<DropReasonCode> for RundlerDropReasonCode {
+    type Error = ConversionError;
+
+    fn try_from(code: DropReasonCode) -> Result<Self, Self::Error> {
+        match code {
+            DropReasonCode::Replaced => Ok(RundlerDropReasonCode::Replaced),
+            DropReasonCode::ExpiredOnChain => Ok(RundlerDropReasonCode::ExpiredOnChain),
+            DropReasonCode::ExpiredOffChain => Ok(RundlerDropReasonCode::ExpiredOffChain),
+            DropReasonCode::Unspecified => Err(ConversionError::InvalidEnumValue(code as i32)),
+        }
+    }
+}
+
+impl From<&RundlerDroppedOp> for DroppedOp {
+    fn from(op: &RundlerDroppedOp) -> Self {
+        DroppedOp {
+            code: DropReasonCode::from(op.code) as i32,
+            message: op.message.clone(),
+            replaced_by: op.replaced_by.map(|h| h.to_proto_bytes()),
+            entry_point: op.entry_point.to_proto_bytes(),
+            dropped_at: op.dropped_at,
+            dropped_at_block: op.dropped_at_block,
+            expired_at: op.expired_at,
+        }
+    }
+}
+
+impl TryFrom<DroppedOp> for RundlerDroppedOp {
+    type Error = ConversionError;
+
+    fn try_from(op: DroppedOp) -> Result<Self, Self::Error> {
+        // A code this version does not know, from a newer pool, fails here. The caller
+        // then gets no drop reason, rather than one under the wrong code.
+        let code = DropReasonCode::try_from(op.code)
+            .map_err(|_| ConversionError::InvalidEnumValue(op.code))?
+            .try_into()?;
+        Ok(RundlerDroppedOp {
+            code,
+            message: op.message,
+            replaced_by: op.replaced_by.map(|h| from_bytes::<B256>(&h)).transpose()?,
+            entry_point: from_bytes(&op.entry_point)?,
+            dropped_at: op.dropped_at,
+            dropped_at_block: op.dropped_at_block,
+            expired_at: op.expired_at,
+        })
+    }
+}
+
 impl From<RundlerEntryPointVersion> for EntryPointVersion {
     fn from(version: RundlerEntryPointVersion) -> Self {
         match version {
@@ -922,6 +981,26 @@ mod tests {
         RundlerEntityUpdateType, RundlerPoolOperationSummary, TryUoFromProto, UserOperation,
         UserOperationVariant,
     };
+
+    #[test]
+    fn dropped_op_round_trip_and_unknown_code() {
+        use rundler_types::pool::{DropReasonCode, DroppedOp};
+
+        let op = DroppedOp {
+            code: DropReasonCode::ExpiredOffChain,
+            message: Some("bundler sponsorship expired".to_string()),
+            replaced_by: Some(B256::repeat_byte(3)),
+            expired_at: Some(7),
+            entry_point: Address::repeat_byte(4),
+            dropped_at: 5,
+            dropped_at_block: Some(6),
+        };
+        let proto = super::DroppedOp::from(&op);
+        assert_eq!(DroppedOp::try_from(proto.clone()).unwrap(), op);
+
+        let unknown = super::DroppedOp { code: 999, ..proto };
+        assert!(DroppedOp::try_from(unknown).is_err());
+    }
 
     /// `R` survives the trip to a remote builder: a reservoir-mode op stays one.
     #[test]

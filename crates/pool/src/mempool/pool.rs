@@ -557,16 +557,14 @@ where
                 });
                 expired.push(*hash);
                 continue;
-            } else if self
+            } else if let Some(max_time_in_pool) = self
                 .config
                 .max_time_in_pool
-                .is_some_and(|m| op.elapsed_time_in_pool() > m)
+                .filter(|m| op.elapsed_time_in_pool() > *m)
             {
                 events.push(PoolEvent::RemovedOp {
                     op_hash: *hash,
-                    reason: OpRemovalReason::Expired {
-                        valid_until: block_timestamp,
-                    },
+                    reason: OpRemovalReason::ExceededMaxTimeInPool { max_time_in_pool },
                 });
                 expired.push(*hash);
                 continue;
@@ -579,7 +577,7 @@ where
             {
                 events.push(PoolEvent::RemovedOp {
                     op_hash: *hash,
-                    reason: OpRemovalReason::Expired {
+                    reason: OpRemovalReason::SponsorshipExpired {
                         valid_until: op
                             .po
                             .perms
@@ -828,8 +826,9 @@ where
         self.mined_hashes_with_block_numbers
             .remove(&(block_number, hash));
 
-        if let Err(error) = self.add_operation_internal(op.clone()) {
-            info!("Could not put back unmined operation: {error}");
+        match self.add_operation_internal(op.clone()) {
+            Ok(op_hash) => self.emit(PoolEvent::RestoredOp { op_hash }),
+            Err(error) => info!("Could not put back unmined operation: {error}"),
         };
         Some(op.po.clone())
     }
@@ -1027,15 +1026,11 @@ where
     ) -> MempoolResult<B256> {
         // Check if operation already known or replacing an existing operation
         // if replacing, remove the existing operation
+        let hash = pool_op.uo().hash();
+        let mut replaced = None;
         if let Some(old_hash) = self.check_replacement(pool_op.uo())? {
-            let new_hash = pool_op.uo().hash();
-            self.emit(PoolEvent::RemovedOp {
-                op_hash: old_hash,
-                reason: OpRemovalReason::Replaced {
-                    replaced_by: new_hash,
-                },
-            });
             self.remove_operation_by_hash(old_hash);
+            replaced = Some(old_hash);
         }
 
         // update counts
@@ -1047,7 +1042,6 @@ where
         }
 
         // create and insert ordered operation
-        let hash = pool_op.uo().hash();
         self.pool_size += pool_op.mem_size();
         self.by_hash.insert(hash, pool_op.clone());
         self.by_id.insert(pool_op.uo().id(), pool_op.clone());
@@ -1067,8 +1061,20 @@ where
                 reason: OpRemovalReason::PoolSizeExceeded,
             });
         }
+        let discarded = removed.contains(&hash);
+        if let Some(old_hash) = replaced {
+            let reason = if discarded {
+                OpRemovalReason::ReplacementDiscarded { replaced_by: hash }
+            } else {
+                OpRemovalReason::Replaced { replaced_by: hash }
+            };
+            self.emit(PoolEvent::RemovedOp {
+                op_hash: old_hash,
+                reason,
+            });
+        }
 
-        if removed.contains(&hash) {
+        if discarded {
             Err(MempoolError::DiscardedOnInsert)?;
         }
 
@@ -1646,6 +1652,18 @@ mod tests {
         assert!(pool.by_hash.is_empty());
         assert!(pool.by_id.is_empty());
         assert!(pool.best.is_empty());
+
+        // A reorg puts it back, and says so, so a drop record for the hash is cleared
+        let mut events = pool.event_sender.subscribe();
+        assert!(pool.unmine_operation(&mined_op).is_some());
+        assert!(pool.get_operation_by_hash(hash).is_some());
+        let restored: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e.event {
+                PoolEvent::RestoredOp { op_hash } => Some(op_hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored, vec![hash]);
     }
 
     #[test]
@@ -2513,6 +2531,7 @@ mod tests {
         assert!(pool.get_operation_by_hash(hash).is_some());
 
         tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut events = pool.event_sender.subscribe();
         pool.do_maintenance(
             0,
             0.into(),
@@ -2521,6 +2540,22 @@ mod tests {
             0,
         );
         assert!(pool.get_operation_by_hash(hash).is_none());
+
+        let mut removed = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let PoolEvent::RemovedOp { op_hash, reason } = event.event {
+                removed.push((op_hash, reason));
+            }
+        }
+        assert_eq!(
+            removed,
+            vec![(
+                hash,
+                OpRemovalReason::ExceededMaxTimeInPool {
+                    max_time_in_pool: Duration::from_secs(1)
+                }
+            )]
+        );
     }
 
     #[test]
@@ -2584,6 +2619,101 @@ mod tests {
 
         pool.do_maintenance(0, Timestamp::from(2), None, GasFees::default(), 0);
         assert_eq!(None, pool.get_operation_by_hash(hash));
+    }
+
+    fn removal_reasons(
+        events: &mut broadcast::Receiver<WithEntryPoint<PoolEvent>>,
+    ) -> Vec<(B256, OpRemovalReason)> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e.event {
+                PoolEvent::RemovedOp { op_hash, reason } => Some((op_hash, reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bundler_enforced_removals_emit_their_own_reasons() {
+        let mut pool = pool();
+        let mut events = pool.event_sender.subscribe();
+        let sender = Address::random();
+        let replaced = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 10,
+            ..base_required_fields()
+        });
+        let replacement = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 11,
+            ..base_required_fields()
+        });
+        let mut sponsored = create_op(Address::random(), 0, 10);
+        sponsored.perms.bundler_sponsorship = Some(BundlerSponsorship {
+            max_cost: U256::from(100),
+            valid_until: 1,
+        });
+
+        let replaced_hash = pool.add_operation(replaced, 0, 0).unwrap();
+        let sponsored_hash = pool.add_operation(sponsored, 0, 0).unwrap();
+        let replacement_hash = pool.add_operation(replacement, 0, 0).unwrap();
+        pool.do_maintenance(0, Timestamp::from(2), None, GasFees::default(), 0);
+
+        assert_eq!(
+            removal_reasons(&mut events),
+            vec![
+                (
+                    replaced_hash,
+                    OpRemovalReason::Replaced {
+                        replaced_by: replacement_hash,
+                    }
+                ),
+                (
+                    sponsored_hash,
+                    OpRemovalReason::SponsorshipExpired {
+                        valid_until: Timestamp::from(1),
+                    }
+                ),
+            ]
+        );
+    }
+
+    /// The replaced op must not be reported as replaced by an op nobody has
+    #[test]
+    fn replacement_discarded_on_insert_is_not_a_replacement() {
+        let mut pool = da_pool_with_capacity(2);
+        let mut events = pool.event_sender.subscribe();
+        let sender = Address::random();
+        let replaced = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 10,
+            ..base_required_fields()
+        });
+        let replacement = create_op_from_required(UserOperationRequiredFields {
+            sender,
+            max_fee_per_gas: 11,
+            ..base_required_fields()
+        });
+        let replacement_hash = replacement.uo.hash();
+
+        let replaced_hash = pool.add_operation(replaced, 0, 0).unwrap();
+        pool.add_operation(create_op(Address::random(), 0, 10), 0, 0)
+            .unwrap();
+        pool.config.max_size_of_pool_bytes = mem_size_of_ordered_pool_op();
+
+        let result = pool.add_operation(replacement, 0, INELIGIBLE_PVG);
+        assert!(matches!(result, Err(MempoolError::DiscardedOnInsert)));
+        assert_eq!(
+            removal_reasons(&mut events),
+            vec![
+                (replacement_hash, OpRemovalReason::PoolSizeExceeded),
+                (
+                    replaced_hash,
+                    OpRemovalReason::ReplacementDiscarded {
+                        replaced_by: replacement_hash
+                    }
+                ),
+            ]
+        );
     }
 
     #[test]

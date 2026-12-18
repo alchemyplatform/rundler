@@ -23,7 +23,7 @@ use http::{Request as HttpRequest, Response as HttpResponse, StatusCode, header:
 use jsonrpsee::server::HttpBody;
 use tower::{Layer, Service};
 
-use crate::types::{MaxBlockRange, RpcPermissions};
+use crate::types::{DropReasonOptIn, MaxBlockRange, RpcPermissions};
 
 /// Tower layer that installs the [`PermissionsHeaderMiddleware`].
 #[derive(Clone)]
@@ -85,10 +85,18 @@ where
         let mut svc = std::mem::replace(&mut self.service, clone);
 
         if self.enabled {
-            let parsed = RpcPermissions::from_headers(req.headers())
-                .and_then(|perms| Ok((perms, MaxBlockRange::from_headers(req.headers())?)));
+            let parsed = RpcPermissions::from_headers(req.headers()).and_then(|perms| {
+                Ok((
+                    perms,
+                    MaxBlockRange::from_headers(req.headers())?,
+                    DropReasonOptIn::from_headers(req.headers())?,
+                ))
+            });
             match parsed {
-                Ok((perms, max_block_range)) => {
+                Ok((perms, max_block_range, drop_reason)) => {
+                    if let Some(drop_reason) = drop_reason {
+                        req.extensions_mut().insert(drop_reason);
+                    }
                     if let Some(perms) = perms {
                         req.extensions_mut().insert(perms);
                     }
@@ -127,6 +135,7 @@ mod tests {
     struct RecordingService {
         saw_permissions: Arc<Mutex<Option<bool>>>,
         saw_max_block_range: Arc<Mutex<Option<u64>>>,
+        saw_drop_reason: Arc<Mutex<Option<bool>>>,
         called: Arc<Mutex<bool>>,
     }
 
@@ -145,6 +154,8 @@ mod tests {
                 Some(req.extensions().get::<RpcPermissions>().is_some());
             *self.saw_max_block_range.lock().unwrap() =
                 req.extensions().get::<MaxBlockRange>().map(|r| r.0);
+            *self.saw_drop_reason.lock().unwrap() =
+                req.extensions().get::<DropReasonOptIn>().map(|d| d.0);
             futures_util::future::ready(Ok(HttpResponse::new(HttpBody::from("ok".to_string()))))
         }
     }
@@ -176,15 +187,20 @@ mod tests {
     async fn disabled_ignores_headers() {
         let inner = RecordingService::default();
         let saw = inner.saw_permissions.clone();
+        let saw_drop_reason = inner.saw_drop_reason.clone();
         let mut svc = PermissionsHeaderLayer::new(false).layer(inner);
 
         let resp = svc
-            .call(request_with(&[("x-rundler-trusted", "true")]))
+            .call(request_with(&[
+                ("x-rundler-trusted", "true"),
+                ("x-rundler-drop-reason", "true"),
+            ]))
             .await
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(*saw.lock().unwrap(), Some(false));
+        assert_eq!(*saw_drop_reason.lock().unwrap(), None);
     }
 
     #[tokio::test]
@@ -202,6 +218,33 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(*saw_perms.lock().unwrap(), Some(false));
         assert_eq!(*saw_range.lock().unwrap(), Some(1000));
+    }
+
+    #[tokio::test]
+    async fn drop_reason_opt_in_is_parsed_like_other_boolean_headers() {
+        for (value, expected) in [("true", Some(true)), ("false", Some(false))] {
+            let inner = RecordingService::default();
+            let saw_perms = inner.saw_permissions.clone();
+            let saw = inner.saw_drop_reason.clone();
+            let mut svc = PermissionsHeaderLayer::new(true).layer(inner);
+            let resp = svc
+                .call(request_with(&[("x-rundler-drop-reason", value)]))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(*saw.lock().unwrap(), expected);
+            assert_eq!(*saw_perms.lock().unwrap(), Some(false));
+        }
+
+        let inner = RecordingService::default();
+        let called = inner.called.clone();
+        let mut svc = PermissionsHeaderLayer::new(true).layer(inner);
+        let resp = svc
+            .call(request_with(&[("x-rundler-drop-reason", "maybe")]))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!*called.lock().unwrap());
     }
 
     #[tokio::test]

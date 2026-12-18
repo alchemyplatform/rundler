@@ -20,6 +20,8 @@ pub(crate) use router::*;
 mod error;
 pub(crate) use error::{EthResult, EthRpcError};
 mod events;
+#[cfg(test)]
+pub(crate) use events::EventProviderResult;
 pub(crate) use events::{
     EventBlockOptions, MAX_CONCURRENT_TRACE_LOOKUPS, ResolvedEventBlockOptions,
     UserOperationEventProviderV0_6, UserOperationEventProviderV0_7,

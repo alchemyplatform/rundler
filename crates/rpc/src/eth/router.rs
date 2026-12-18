@@ -44,6 +44,7 @@ use crate::{
 pub(crate) struct EntryPointRouterBuilder {
     entry_points: HashMap<Address, Arc<dyn EntryPointRoute>>,
     event_block_distance: Option<u64>,
+    event_block_distance_fallback: Option<u64>,
 }
 
 impl EntryPointRouterBuilder {
@@ -61,10 +62,17 @@ impl EntryPointRouterBuilder {
         self
     }
 
+    /// Set the fallback event block distance the routes' event providers were built with
+    pub(crate) fn event_block_distance_fallback(mut self, fallback: Option<u64>) -> Self {
+        self.event_block_distance_fallback = fallback;
+        self
+    }
+
     pub(crate) fn build(self) -> EntryPointRouter {
         EntryPointRouter {
             entry_points: self.entry_points,
             event_block_distance: self.event_block_distance,
+            event_block_distance_fallback: self.event_block_distance_fallback,
         }
     }
 }
@@ -73,6 +81,7 @@ impl EntryPointRouterBuilder {
 pub(crate) struct EntryPointRouter {
     entry_points: HashMap<Address, Arc<dyn EntryPointRoute>>,
     event_block_distance: Option<u64>,
+    event_block_distance_fallback: Option<u64>,
 }
 
 impl fmt::Debug for EntryPointRouter {
@@ -95,6 +104,12 @@ impl EntryPointRouter {
     /// handlers pass this to `EventBlockOptions::resolve` before fanning out.
     pub(crate) fn event_block_distance(&self) -> Option<u64> {
         self.event_block_distance
+    }
+
+    /// The distance a mined lookup without a caller-supplied range falls back to when
+    /// its first query fails. The lookup does not report whether it did.
+    pub(crate) fn event_block_distance_fallback(&self) -> Option<u64> {
+        self.event_block_distance_fallback
     }
 
     pub(crate) fn check_and_get_route(

@@ -238,6 +238,8 @@ List of command line options for configuring the Pool.
   - env: _POOL_SUSPECT_RPC_BACKOFF_INITIAL_SECS_
 - `--pool.suspect_rpc_backoff_max_secs`: Maximum delay in seconds between suspect isolation attempts (default: `600`)
   - env: _POOL_SUSPECT_RPC_BACKOFF_MAX_SECS_
+- `--pool.drop_store_ttl_secs`: How long dropped user operation records, returned as `dropReason` by `rundler_getUserOperationStatus`, are kept in memory, in seconds, from 1 to 31536000. Records are lost on restart. (default: `172800`)
+  - env: _POOL_DROP_STORE_TTL_SECS_
 
 ## Builder Options
 
