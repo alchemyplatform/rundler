@@ -533,40 +533,44 @@ where
             .debug_trace_transaction_call(tx_hash, trace_options)
             .await?;
 
-        // breadth first search for the user operation in the trace
-        let mut frame_queue = VecDeque::from([trace]);
+        // Breadth first search for the user operation in the trace. The queue holds each
+        // frame's subcalls as one list, so queueing them moves the list instead of copying
+        // each frame.
+        let mut frame_queue = VecDeque::from([vec![trace].into_iter()]);
 
-        while let Some(call_frame) = frame_queue.pop_front() {
-            // A failed frame's effects, including those of its subcalls, were rolled back,
-            // so it can't hold the user operation that emitted the event. Check `error`
-            // directly: `is_revert` only matches "execution reverted", which misses frames
-            // that ran out of gas or failed in other ways.
-            if call_frame.error.is_some() || call_frame.revert_reason.is_some() {
-                continue;
-            }
-
-            // check if the call is to an entrypoint, if not enqueue the child calls if any.
-            // Only a CALL runs the entry point in its own context, so a DELEGATECALL into its
-            // code can't emit its event.
-            if call_frame.typ.eq_ignore_ascii_case("CALL")
-                && call_frame
-                    .to
-                    .is_some_and(|to| to == self.entry_point_address)
-            {
-                // check if the user operation is in the call frame
-                if let Some(uo) = E::get_user_operations_from_tx_data(
-                    self.entry_point_address,
-                    call_frame.input,
-                    auth_list,
-                    &self.chain_spec,
-                )
-                .into_iter()
-                .find(|op| op.hash() == user_op_hash)
-                {
-                    return Ok(Some(uo));
+        while let Some(call_frames) = frame_queue.pop_front() {
+            for call_frame in call_frames {
+                // A failed frame's effects, including those of its subcalls, were rolled
+                // back, so it can't hold the user operation that emitted the event. Check
+                // `error` directly: `is_revert` only matches "execution reverted", which
+                // misses frames that ran out of gas or failed in other ways.
+                if call_frame.error.is_some() || call_frame.revert_reason.is_some() {
+                    continue;
                 }
-            } else {
-                frame_queue.extend(call_frame.calls)
+
+                // check if the call is to an entrypoint, if not enqueue the child calls if
+                // any. Only a CALL runs the entry point in its own context, so a
+                // DELEGATECALL into its code can't emit its event.
+                if call_frame.typ.eq_ignore_ascii_case("CALL")
+                    && call_frame
+                        .to
+                        .is_some_and(|to| to == self.entry_point_address)
+                {
+                    // check if the user operation is in the call frame
+                    if let Some(uo) = E::get_user_operations_from_tx_data(
+                        self.entry_point_address,
+                        call_frame.input,
+                        auth_list,
+                        &self.chain_spec,
+                    )
+                    .into_iter()
+                    .find(|op| op.hash() == user_op_hash)
+                    {
+                        return Ok(Some(uo));
+                    }
+                } else {
+                    frame_queue.push_back(call_frame.calls.into_iter());
+                }
             }
         }
 
@@ -752,6 +756,32 @@ mod tests {
 
         let found = find_in_trace(&chain_spec, wrapper_frame(vec![failed_caller]), hash).await;
         assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn trace_find_user_operation_searches_past_other_frames() {
+        let chain_spec = ChainSpec::default();
+        let (frame, hash) = handle_ops_frame(&chain_spec);
+        let failed = GethDebugTracerCallFrame {
+            to: Some(Address::repeat_byte(0xbb)),
+            error: Some("out of gas".to_string()),
+            ..Default::default()
+        };
+        let other = GethDebugTracerCallFrame {
+            to: Some(Address::repeat_byte(0xbb)),
+            ..Default::default()
+        };
+        let caller = GethDebugTracerCallFrame {
+            to: Some(Address::repeat_byte(0xbb)),
+            calls: vec![other.clone(), frame],
+            ..Default::default()
+        };
+        // The op is in the last subcall of the last subcall, after a failed frame and
+        // frames that don't hold it.
+        let trace = wrapper_frame(vec![failed, other, caller]);
+
+        let found = find_in_trace(&chain_spec, trace, hash).await;
+        assert_eq!(found.map(|op| op.hash()), Some(hash));
     }
 
     #[tokio::test]
@@ -957,44 +987,68 @@ mod tests {
             beneficiary: Address::ZERO,
         }
         .abi_encode();
-        let tx = eip7702_transaction(tx_hash, entry_point, input, vec![other, auth]);
         let event = event_log(entry_point, user_operation_event(hash, sender));
         let receipt = receipt_with_logs(vec![
             event_log(entry_point, BeforeExecution {}),
             event.clone(),
         ]);
-        let mut provider = MockEvmProvider::new();
-        provider
-            .expect_get_transaction_by_hash()
-            .returning(move |_| Ok(Some(tx.clone())));
-        provider
-            .expect_get_transaction_receipt()
-            .returning(move |_| Ok(Some(receipt.clone())));
-        let events = UserOperationEventProviderImpl::<_, EntryPointFiltersV0_7>::new(
-            chain_spec,
-            entry_point,
-            provider,
-            None,
-            Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS)),
-        );
-
-        let found = events
-            .get_user_operation(hash, tx_hash, &event)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.user_operation, expected);
-
-        let block_options = ResolvedEventBlockOptions {
-            block_option: FilterBlockOption::default(),
-            caller_supplied: false,
-            max_block_range: None,
+        // The traces of a transaction that calls the entry point, and of one that calls
+        // another contract that calls it. Lookups decode the first transaction's input, and
+        // search the second transaction's trace.
+        let entry_point_call = GethDebugTracerCallFrame {
+            typ: "CALL".to_string(),
+            to: Some(entry_point),
+            input: Bytes::from(input),
+            ..Default::default()
         };
-        let (found, _) = events
-            .get_mined_and_receipt(hash, Some(tx_hash), block_options)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.user_operation, expected);
+        for trace in [
+            entry_point_call.clone(),
+            wrapper_frame(vec![entry_point_call]),
+        ] {
+            // A trace's top call frame is the transaction's own call.
+            let tx = eip7702_transaction(
+                tx_hash,
+                trace.to.unwrap(),
+                trace.input.to_vec(),
+                vec![other.clone(), auth.clone()],
+            );
+            let receipt = receipt.clone();
+            let mut provider = MockEvmProvider::new();
+            provider
+                .expect_get_transaction_by_hash()
+                .returning(move |_| Ok(Some(tx.clone())));
+            provider
+                .expect_get_transaction_receipt()
+                .returning(move |_| Ok(Some(receipt.clone())));
+            provider
+                .expect_debug_trace_transaction_call()
+                .returning(move |_, _| Ok(trace.clone()));
+            let events = UserOperationEventProviderImpl::<_, EntryPointFiltersV0_7>::new(
+                chain_spec.clone(),
+                entry_point,
+                provider,
+                None,
+                Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS)),
+            );
+
+            let found = events
+                .get_user_operation(hash, tx_hash, &event)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.user_operation, expected);
+
+            let block_options = ResolvedEventBlockOptions {
+                block_option: FilterBlockOption::default(),
+                caller_supplied: false,
+                max_block_range: None,
+            };
+            let (found, _) = events
+                .get_mined_and_receipt(hash, Some(tx_hash), block_options)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.user_operation, expected);
+        }
     }
 }
