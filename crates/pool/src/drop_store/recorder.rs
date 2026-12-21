@@ -159,11 +159,13 @@ impl DropRecorder {
         store: Arc<dyn DropStore>,
         not_before: NotBefore,
         queue_capacity: usize,
+        // the head at startup, for drops recorded before the first chain update
+        latest_block: Option<u64>,
     ) -> Self {
         Self {
             store,
             queue_capacity: queue_capacity.max(1),
-            latest_block: None,
+            latest_block,
             recently_mined: Recent::default(),
             recently_unmined: Recent::default(),
             replaced_by_mined: Recent::default(),
@@ -452,7 +454,7 @@ mod tests {
     fn recorder() -> (DropRecorder, Arc<InMemoryDropStore>) {
         let store = Arc::new(InMemoryDropStore::new(Duration::from_secs(60), 100));
         (
-            DropRecorder::new(store.clone(), NotBefore::default(), 100),
+            DropRecorder::new(store.clone(), NotBefore::default(), 100, None),
             store,
         )
     }
@@ -461,7 +463,7 @@ mod tests {
         let store = Arc::new(InMemoryDropStore::new(Duration::from_secs(60), 100));
         let reader = DropStoreReader::new(store.clone(), Duration::from_secs(1));
         (
-            DropRecorder::new(store, reader.not_before().clone(), 100),
+            DropRecorder::new(store, reader.not_before().clone(), 100, None),
             reader,
         )
     }
@@ -575,6 +577,17 @@ mod tests {
         assert_eq!(op.expired_at, Some(100));
         assert_eq!(op.entry_point, EP);
         assert_eq!(op.dropped_at_block, Some(42));
+    }
+
+    /// A drop before the first chain update still gets a block, or it is never served
+    #[test]
+    fn drop_before_the_first_chain_update_uses_the_startup_head() {
+        let store = Arc::new(InMemoryDropStore::new(Duration::from_secs(60), 100));
+        let mut recorder = DropRecorder::new(store, NotBefore::default(), 100, Some(7));
+        let Some(WriteCmd::Record(_, op)) = recorder.handle_event(expired(B256::ZERO)) else {
+            panic!("expected a record");
+        };
+        assert_eq!(op.dropped_at_block, Some(7));
     }
 
     #[test]
