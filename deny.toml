@@ -38,6 +38,7 @@ allow = [
 exceptions = [
     { allow = ["CC0-1.0"], name = "tiny-keccak" },
     { allow = ["OpenSSL"], name = "ring" },
+    { allow = ["BSL-1.0"], name = "xxhash-rust" },
 ]
 
 [[licenses.clarify]]
