@@ -64,12 +64,31 @@ impl MaxBlockRange {
     }
 }
 
+/// Per-request opt-in to `dropReason` on `rundler_getUserOperationStatus`, parsed from
+/// the [`headers::DROP_REASON`] header. Like [`MaxBlockRange`], not a permission.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DropReasonOptIn(pub(crate) bool);
+
+impl DropReasonOptIn {
+    /// Parse the drop reason opt-in from HTTP headers, if present.
+    pub(crate) fn from_headers(
+        headers: &http::HeaderMap,
+    ) -> Result<Option<Self>, PermissionsHeaderError> {
+        Ok(header_str(headers, headers::DROP_REASON)?
+            .map(|s| parse_bool(headers::DROP_REASON, s))
+            .transpose()?
+            .map(DropReasonOptIn))
+    }
+}
+
 /// HTTP header names carrying per-request user operation permissions.
 ///
 /// Header lookups are case-insensitive, so these are stored lowercased.
 pub(crate) mod headers {
     /// Override for the maximum block range used when looking up user operation events.
     pub(crate) const MAX_BLOCK_RANGE: &str = "x-rundler-max-block-range";
+    /// Whether `rundler_getUserOperationStatus` may return a `dropReason`.
+    pub(crate) const DROP_REASON: &str = "x-rundler-drop-reason";
     /// Whether the user operation is trusted.
     pub(crate) const TRUSTED: &str = "x-rundler-trusted";
     /// Maximum number of user operations allowed for a sender in the mempool.

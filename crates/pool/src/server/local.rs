@@ -34,9 +34,9 @@ use rundler_types::{
     EntityUpdate, EntryPointAbiVersion, UserOperation, UserOperationId, UserOperationPermissions,
     UserOperationVariant,
     pool::{
-        BundleOutcome, MempoolError, NewHead, PaymasterMetadata, Pool, PoolError, PoolOperation,
-        PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation, ReputationStatus,
-        StakeStatus,
+        BundleOutcome, DroppedOp, MempoolError, NewHead, PaymasterMetadata, Pool, PoolError,
+        PoolOperation, PoolOperationStatus, PoolOperationSummary, PoolResult, Reputation,
+        ReputationStatus, StakeStatus,
     },
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -44,6 +44,7 @@ use tracing::{Level, error, info};
 
 use crate::{
     chain::{ChainSubscriber, UpdateType},
+    drop_store::{DROP_STORE_READ_TIMEOUT, DropStore, DropStoreReader},
     mempool::{Mempool, OperationOrigin},
 };
 
@@ -60,6 +61,7 @@ pub struct LocalPoolBuilder {
     req_sender: mpsc::UnboundedSender<ServerRequest>,
     req_receiver: mpsc::UnboundedReceiver<ServerRequest>,
     block_sender: broadcast::Sender<NewHead>,
+    drop_store: Option<DropStoreReader>,
 }
 
 impl LocalPoolBuilder {
@@ -71,13 +73,28 @@ impl LocalPoolBuilder {
             req_sender,
             req_receiver,
             block_sender,
+            drop_store: None,
         }
+    }
+
+    /// Record dropped operations in `store` and serve them from `get_dropped_op`.
+    ///
+    /// Without a store, nothing is recorded and `get_dropped_op` always returns `None`.
+    /// Call before `get_handle`: handles created earlier do not see the store.
+    pub fn with_drop_store(mut self, store: Arc<dyn DropStore>) -> Self {
+        self.drop_store = Some(DropStoreReader::new(store, DROP_STORE_READ_TIMEOUT));
+        self
+    }
+
+    pub(crate) fn drop_store_reader(&self) -> Option<&DropStoreReader> {
+        self.drop_store.as_ref()
     }
 
     /// Get a handle to the local pool server that can be used to make requests
     pub fn get_handle(&self) -> LocalPoolHandle {
         LocalPoolHandle {
             req_sender: self.req_sender.clone(),
+            drop_store: self.drop_store.clone(),
             metric: LocalPoolMetrics::default(),
         }
     }
@@ -107,6 +124,8 @@ impl LocalPoolBuilder {
 #[derive(Debug, Clone)]
 pub struct LocalPoolHandle {
     req_sender: mpsc::UnboundedSender<ServerRequest>,
+    // Read directly, not through the server loop, so a slow store never delays pool requests
+    drop_store: Option<DropStoreReader>,
     metric: LocalPoolMetrics,
 }
 
@@ -477,6 +496,13 @@ impl Pool for LocalPoolHandle {
         match resp {
             ServerResponse::GetOpStatus { status } => Ok(status),
             _ => Err(PoolError::UnexpectedResponse),
+        }
+    }
+
+    async fn get_dropped_op(&self, hash: B256) -> PoolResult<Option<DroppedOp>> {
+        match &self.drop_store {
+            Some(reader) => Ok(reader.get(hash).await),
+            None => Ok(None),
         }
     }
 }

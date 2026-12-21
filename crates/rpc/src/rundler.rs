@@ -11,7 +11,7 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::{Address, B256, U64, U128, U256};
 use anyhow::Context;
@@ -19,25 +19,65 @@ use async_trait::async_trait;
 use futures_util::future;
 use http::Extensions;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use rundler_provider::{EvmProvider, FeeEstimator};
+use metrics::Counter;
+use metrics_derive::Metrics;
+use rundler_provider::{EvmProvider, FeeEstimator, FilterBlockOption};
 use rundler_types::{
     GasFees, UserOperation, UserOperationId, UserOperationVariant,
     authorization::Eip7702Auth,
     builder::{Builder as BuilderT, DelegationId, DelegationStatus},
     chain::ChainSpec,
-    pool::Pool,
+    pool::{DroppedOp, Pool, PoolResult},
 };
 use tracing::instrument;
 
 use crate::{
     eth::{EntryPointRouter, EthResult, EthRpcError, EventBlockOptions, ResolvedEventBlockOptions},
     types::{
-        MaxBlockRange, RpcBlockOption, RpcDelegationStatus, RpcMinedUserOperation,
-        RpcSuggestedGasFees, RpcUserOperation, RpcUserOperationGasPrice, RpcUserOperationStatus,
-        UOStatusEnum, UserOperationStatusEnum,
+        DropReasonOptIn, MaxBlockRange, RpcBlockOption, RpcDelegationStatus, RpcDropReason,
+        RpcMinedUserOperation, RpcSuggestedGasFees, RpcUserOperation, RpcUserOperationGasPrice,
+        RpcUserOperationStatus, UOStatusEnum, UserOperationStatusEnum,
     },
     utils::{self, TryIntoRundlerType},
 };
+
+/// Maximum time `rundler_getUserOperationStatus` waits for a drop reason. A little
+/// above the pool's own store read timeout, to allow for a remote pool hop.
+const DROP_REASON_LOOKUP_TIMEOUT: Duration = Duration::from_millis(150);
+
+#[derive(Metrics, Clone)]
+#[metrics(scope = "rpc_rundler")]
+struct RundlerApiMetrics {
+    #[metric(describe = "the number of drop reason lookups that failed or timed out.")]
+    drop_reason_lookup_failures: Counter,
+}
+
+/// How many blocks before `droppedAtBlock` the mined lookup must start. The drop
+/// recorder can be ahead of the mempool when it stamps a record, so the operation may
+/// have been mined a few blocks before the recorded one. A judgement, not a derived bound.
+const DROP_REASON_BLOCK_MARGIN: u64 = 16;
+
+/// Best effort: any failure or timeout returns `None`, so the caller gets plain `unknown`
+async fn lookup_drop_reason(
+    uo_hash: B256,
+    lookup: impl Future<Output = PoolResult<Option<DroppedOp>>>,
+    timeout: Duration,
+    metrics: &RundlerApiMetrics,
+) -> Option<RpcDropReason> {
+    match tokio::time::timeout(timeout, lookup).await {
+        Ok(Ok(op)) => op.map(RpcDropReason::from),
+        Ok(Err(error)) => {
+            metrics.drop_reason_lookup_failures.increment(1);
+            tracing::debug!("drop reason lookup failed for {uo_hash:?}: {error}");
+            None
+        }
+        Err(_) => {
+            metrics.drop_reason_lookup_failures.increment(1);
+            tracing::debug!("drop reason lookup timed out for {uo_hash:?}");
+            None
+        }
+    }
+}
 
 /// Settings for the rundler API
 #[derive(Clone, Copy, Debug)]
@@ -142,6 +182,7 @@ pub(crate) struct RundlerApi<P, F, E> {
     evm_provider: E,
     builder: Arc<dyn BuilderT>,
     settings: RundlerApiSettings,
+    metrics: RundlerApiMetrics,
 }
 
 #[async_trait]
@@ -200,7 +241,12 @@ where
         };
         utils::safe_call_rpc_handler(
             "rundler_getUserOperationStatus",
-            RundlerApi::get_user_operation_status(self, uo_hash, block_options),
+            RundlerApi::get_user_operation_status(
+                self,
+                uo_hash,
+                block_options,
+                ext.get::<DropReasonOptIn>().is_some_and(|d| d.0),
+            ),
         )
         .await
     }
@@ -276,6 +322,7 @@ where
             evm_provider,
             builder,
             settings,
+            metrics: RundlerApiMetrics::default(),
         }
     }
     #[instrument(skip_all)]
@@ -389,6 +436,7 @@ where
         &self,
         uo_hash: B256,
         block_options: EventBlockOptions,
+        include_drop_reason: bool,
     ) -> EthResult<RpcUserOperationStatus> {
         // Fetch pool status first to get preconf info for the mined query
         let op_status = self
@@ -400,6 +448,7 @@ where
         // Fetch mined UO + receipt.
         // If preconfirmed, we know the entry point so query it directly.
         // Otherwise, fan out to all entry points.
+        let mut searched = None;
         let mined_results = if let Some(pool_status) = op_status.as_ref()
             && self.chain_spec.flashblocks_enabled
             && let Some(preconf_info) = &pool_status.preconf_info
@@ -434,6 +483,7 @@ where
                 )
                 .await
                 .map_err(EthRpcError::from)?;
+            searched = Some(block_options);
 
             let mined_futs = self.entry_point_router.entry_points().map(|ep| {
                 self.entry_point_router
@@ -476,7 +526,59 @@ where
             valid_until: None,
             valid_after: None,
             pending_bundle: None,
+            drop_reason: if include_drop_reason {
+                self.get_drop_reason(uo_hash, searched).await
+            } else {
+                None
+            },
         })
+    }
+
+    /// Returns the drop reason only if the mined lookup searched every block from the
+    /// drop to the head. Had the operation been mined since, the lookup would have
+    /// found it, whatever the drop store missed.
+    async fn get_drop_reason(
+        &self,
+        uo_hash: B256,
+        searched: Option<ResolvedEventBlockOptions>,
+    ) -> Option<RpcDropReason> {
+        let searched = searched?;
+        let FilterBlockOption::Range {
+            from_block: Some(from),
+            to_block: Some(to),
+        } = searched.block_option
+        else {
+            return None;
+        };
+        let (mut from, to) = (from.as_number()?, to.as_number()?);
+
+        let reason = lookup_drop_reason(
+            uo_hash,
+            self.pool_server.get_dropped_op(uo_hash),
+            DROP_REASON_LOOKUP_TIMEOUT,
+            &self.metrics,
+        )
+        .await?;
+        let dropped_at_block = reason.dropped_at_block?.to::<u64>();
+
+        // The range has to reach the head as it is now: a block that landed while the
+        // lookup ran may have mined the operation.
+        if to < self.evm_provider.get_block_number().await.ok()? {
+            return None;
+        }
+        if !searched.caller_supplied
+            && let Some(fallback) = self.entry_point_router.event_block_distance_fallback()
+        {
+            // the lookup may have retried over this narrower range
+            let fallback = searched
+                .max_block_range
+                .map_or(fallback, |m| fallback.min(m));
+            from = from.max(to.saturating_sub(fallback));
+        }
+
+        (from <= dropped_at_block.saturating_sub(DROP_REASON_BLOCK_MARGIN)
+            && dropped_at_block <= to)
+            .then_some(reason)
     }
 
     async fn get_pending_user_operation_by_sender_nonce(
@@ -637,11 +739,572 @@ mod tests {
     use alloy_eips::eip7702::Authorization;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use rundler_provider::{MockEvmProvider, MockFeeEstimator};
-    use rundler_types::{builder::MockBuilder, pool::MockPool};
+    use rundler_provider::{MockEvmProvider, MockFeeEstimator, StateOverride, TransactionReceipt};
+    use rundler_sim::GasEstimationError;
+    use rundler_types::{
+        EntryPointVersion, GasEstimate, UserOperationOptionalGas,
+        builder::MockBuilder,
+        pool::{DropReasonCode, DroppedOp, MockPool, PoolError},
+        v0_6,
+    };
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::eth::EntryPointRouterBuilder;
+    use crate::{
+        eth::{EntryPointRoute, EntryPointRouterBuilder, EventProviderResult},
+        types::{RpcAddress, RpcUserOperationByHash, RpcUserOperationReceipt, UOStatusEnum},
+    };
+
+    const EP: Address = Address::repeat_byte(0xee);
+
+    /// Route whose only behavior is to report the op as mined or not
+    struct FakeRoute {
+        mined: Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>,
+    }
+
+    #[async_trait]
+    impl EntryPointRoute for FakeRoute {
+        fn version(&self) -> EntryPointVersion {
+            EntryPointVersion::V0_6
+        }
+
+        fn address(&self) -> Address {
+            EP
+        }
+
+        async fn get_mined_by_hash(
+            &self,
+            _hash: B256,
+            _block_options: ResolvedEventBlockOptions,
+        ) -> EventProviderResult<Option<RpcUserOperationByHash>> {
+            unimplemented!()
+        }
+
+        async fn get_mined_from_tx_receipt(
+            &self,
+            _uo_hash: B256,
+            _tx_receipt: TransactionReceipt,
+        ) -> EventProviderResult<Option<RpcUserOperationByHash>> {
+            unimplemented!()
+        }
+
+        async fn get_receipt(
+            &self,
+            _hash: B256,
+            _bundle_transaction: Option<B256>,
+            _block_options: ResolvedEventBlockOptions,
+        ) -> EventProviderResult<Option<RpcUserOperationReceipt>> {
+            unimplemented!()
+        }
+
+        async fn get_receipt_from_tx_receipt(
+            &self,
+            _uo_hash: B256,
+            _tx_receipt: TransactionReceipt,
+        ) -> EventProviderResult<Option<RpcUserOperationReceipt>> {
+            unimplemented!()
+        }
+
+        async fn get_mined_and_receipt(
+            &self,
+            _hash: B256,
+            _bundle_transaction: Option<B256>,
+            _block_options: ResolvedEventBlockOptions,
+        ) -> EventProviderResult<Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>>
+        {
+            Ok(self.mined.clone())
+        }
+
+        async fn estimate_gas(
+            &self,
+            _uo: UserOperationOptionalGas,
+            _state_override: Option<StateOverride>,
+        ) -> Result<GasEstimate, GasEstimationError> {
+            unimplemented!()
+        }
+
+        async fn check_signature(&self, _uo: UserOperationVariant) -> anyhow::Result<bool> {
+            unimplemented!()
+        }
+    }
+
+    fn mined(hash: B256) -> (RpcUserOperationByHash, RpcUserOperationReceipt) {
+        let uo: UserOperationVariant =
+            v0_6::UserOperationBuilder::new(&ChainSpec::default(), Default::default())
+                .build()
+                .into();
+        let tx_receipt: TransactionReceipt = serde_json::from_value(json!({
+            "transactionHash": B256::ZERO,
+            "transactionIndex": "0x0",
+            "blockHash": B256::ZERO,
+            "blockNumber": "0x1",
+            "from": Address::ZERO,
+            "to": EP,
+            "gasUsed": "0x1",
+            "cumulativeGasUsed": "0x1",
+            "effectiveGasPrice": "0x1",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "type": "0x2",
+            "status": "0x1"
+        }))
+        .unwrap();
+        (
+            RpcUserOperationByHash {
+                user_operation: uo.into(),
+                entry_point: EP.into(),
+                block_number: None,
+                block_hash: None,
+                transaction_hash: None,
+            },
+            RpcUserOperationReceipt {
+                user_op_hash: hash,
+                entry_point: EP.into(),
+                sender: RpcAddress::from(Address::ZERO),
+                nonce: U256::ZERO,
+                paymaster: RpcAddress::from(Address::ZERO),
+                actual_gas_cost: U256::ZERO,
+                actual_gas_used: U128::ZERO,
+                success: true,
+                reason: String::new(),
+                logs: vec![],
+                receipt: tx_receipt,
+                status: UOStatusEnum::Mined,
+            },
+        )
+    }
+
+    fn dropped_op() -> DroppedOp {
+        DroppedOp {
+            code: DropReasonCode::Replaced,
+            message: Some("replaced by an operation with higher fees".to_string()),
+            replaced_by: Some(B256::repeat_byte(2)),
+            expired_at: None,
+            entry_point: EP,
+            dropped_at: 0x675890a1,
+            dropped_at_block: Some(DROPPED_AT_BLOCK),
+        }
+    }
+
+    const DROPPED_AT_BLOCK: u64 = 0x1922c5a;
+    const HEAD: u64 = DROPPED_AT_BLOCK + 10;
+
+    fn status_api(
+        pool: MockPool,
+        mined: Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>,
+    ) -> RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider> {
+        status_api_with_distances(pool, mined, None, None, vec![HEAD])
+    }
+
+    fn status_api_with_distances(
+        pool: MockPool,
+        mined: Option<(RpcUserOperationByHash, RpcUserOperationReceipt)>,
+        event_block_distance: Option<u64>,
+        event_block_distance_fallback: Option<u64>,
+        // head returned by each lookup in turn; the last one repeats
+        heads: Vec<u64>,
+    ) -> RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider> {
+        let mut provider = MockEvmProvider::default();
+        let mut lookups = 0;
+        provider.expect_get_block_number().returning(move || {
+            lookups += 1;
+            Ok(heads[(lookups - 1).min(heads.len() - 1)])
+        });
+        let router = EntryPointRouterBuilder::default()
+            .add_route(FakeRoute { mined })
+            .event_block_distance(event_block_distance)
+            .event_block_distance_fallback(event_block_distance_fallback)
+            .build();
+        RundlerApi::new(
+            &ChainSpec::default(),
+            router,
+            pool,
+            MockFeeEstimator::default(),
+            provider,
+            Arc::new(MockBuilder::default()),
+            RundlerApiSettings::default(),
+        )
+    }
+
+    fn pool_without_op() -> MockPool {
+        let mut pool = MockPool::default();
+        pool.expect_get_op_status().returning(|_| Ok(None));
+        pool
+    }
+
+    async fn status_json(api: &RundlerApi<MockPool, MockFeeEstimator, MockEvmProvider>) -> Value {
+        let status = api
+            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default(), true)
+            .await
+            .unwrap();
+        serde_json::to_value(status).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unknown_with_drop_record_returns_drop_reason() {
+        let mut pool = pool_without_op();
+        pool.expect_get_dropped_op()
+            .returning(|_| Ok(Some(dropped_op())));
+
+        let json = status_json(&status_api(pool, None)).await;
+        assert_eq!(json["status"], "unknown");
+        assert_eq!(
+            json["dropReason"],
+            json!({
+                "code": "replaced",
+                "message": "replaced by an operation with higher fees",
+                "replacedBy": B256::repeat_byte(2),
+                "droppedAt": "0x675890a1",
+                "droppedAtBlock": "0x1922c5a",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn expiry_drop_reasons_carry_expired_at() {
+        for (code, message, name) in [
+            (
+                DropReasonCode::ExpiredOnChain,
+                "valid time range ended",
+                "expiredOnChain",
+            ),
+            (
+                DropReasonCode::ExpiredOffChain,
+                "bundler sponsorship expired",
+                "expiredOffChain",
+            ),
+        ] {
+            let mut pool = pool_without_op();
+            pool.expect_get_dropped_op().returning(move |_| {
+                Ok(Some(DroppedOp {
+                    code,
+                    message: Some(message.to_string()),
+                    replaced_by: None,
+                    expired_at: Some(0x67588f00),
+                    ..dropped_op()
+                }))
+            });
+
+            let json = status_json(&status_api(pool, None)).await;
+            assert_eq!(
+                json["dropReason"],
+                json!({
+                    "code": name,
+                    "message": message,
+                    "expiredAt": "0x67588f00",
+                    "droppedAt": "0x675890a1",
+                    "droppedAtBlock": "0x1922c5a",
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_reason_omits_missing_fields() {
+        let mut pool = pool_without_op();
+        pool.expect_get_dropped_op().returning(|_| {
+            Ok(Some(DroppedOp {
+                code: DropReasonCode::ExpiredOnChain,
+                message: None,
+                replaced_by: None,
+                expired_at: None,
+                entry_point: EP,
+                dropped_at: 1,
+                dropped_at_block: Some(DROPPED_AT_BLOCK),
+            }))
+        });
+
+        let json = status_json(&status_api(pool, None)).await;
+        assert_eq!(
+            json["dropReason"],
+            json!({"code": "expiredOnChain", "droppedAt": "0x1", "droppedAtBlock": "0x1922c5a"})
+        );
+    }
+
+    struct Lookup {
+        block_option: Option<FilterBlockOption>,
+        event_block_distance: Option<u64>,
+        event_block_distance_fallback: Option<u64>,
+        max_block_range: Option<u64>,
+        dropped_at_block: Option<u64>,
+        heads: Vec<u64>,
+    }
+
+    impl Default for Lookup {
+        fn default() -> Self {
+            Self {
+                block_option: None,
+                event_block_distance: None,
+                event_block_distance_fallback: None,
+                max_block_range: None,
+                dropped_at_block: Some(DROPPED_AT_BLOCK),
+                heads: vec![HEAD],
+            }
+        }
+    }
+
+    fn range(from: u64, to: u64) -> Option<FilterBlockOption> {
+        Some(FilterBlockOption::Range {
+            from_block: Some(from.into()),
+            to_block: Some(to.into()),
+        })
+    }
+
+    async fn has_drop_reason(lookup: Lookup) -> bool {
+        let mut pool = pool_without_op();
+        pool.expect_get_dropped_op().returning(move |_| {
+            Ok(Some(DroppedOp {
+                dropped_at_block: lookup.dropped_at_block,
+                ..dropped_op()
+            }))
+        });
+        let api = status_api_with_distances(
+            pool,
+            None,
+            lookup.event_block_distance,
+            lookup.event_block_distance_fallback,
+            lookup.heads,
+        );
+        let options = EventBlockOptions {
+            block_option: lookup.block_option,
+            max_block_range: lookup.max_block_range,
+        };
+        let status = api
+            .get_user_operation_status(B256::repeat_byte(1), options, true)
+            .await
+            .unwrap();
+        assert!(matches!(status.status, UserOperationStatusEnum::Unknown));
+        status.drop_reason.is_some()
+    }
+
+    const EARLIEST_START: u64 = DROPPED_AT_BLOCK - DROP_REASON_BLOCK_MARGIN;
+
+    /// Had the op been mined since the drop, a lookup over these blocks would have found it
+    #[tokio::test]
+    async fn drop_reason_returned_when_every_block_since_the_drop_was_searched() {
+        assert!(has_drop_reason(Lookup::default()).await);
+        assert!(
+            has_drop_reason(Lookup {
+                event_block_distance: Some(HEAD - EARLIEST_START),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START, HEAD),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn no_drop_reason_when_the_drop_is_older_than_the_searched_range() {
+        assert!(
+            !has_drop_reason(Lookup {
+                event_block_distance: Some(HEAD - EARLIEST_START - 1),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            !has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START + 1, HEAD),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn no_drop_reason_when_the_range_does_not_reach_the_head() {
+        assert!(
+            !has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START, HEAD - 1),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            !has_drop_reason(Lookup {
+                block_option: Some(FilterBlockOption::AtBlockHash(B256::repeat_byte(9))),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn no_drop_reason_without_a_usable_dropped_at_block() {
+        assert!(
+            !has_drop_reason(Lookup {
+                dropped_at_block: None,
+                ..Default::default()
+            })
+            .await
+        );
+        // the drop is newer than anything the lookup searched
+        assert!(
+            !has_drop_reason(Lookup {
+                dropped_at_block: Some(HEAD + 1),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// A block that lands while the mined lookup runs was not searched
+    #[tokio::test]
+    async fn no_drop_reason_when_the_head_moved_during_the_lookup() {
+        // without a range the head is read once to resolve the window, then again
+        assert!(
+            !has_drop_reason(Lookup {
+                heads: vec![HEAD, HEAD + 1],
+                ..Default::default()
+            })
+            .await
+        );
+        // a numeric range needs no head to resolve
+        assert!(
+            !has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START, HEAD),
+                heads: vec![HEAD + 1],
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// The per-request maximum caps the fallback retry, as it does in the lookup
+    #[tokio::test]
+    async fn per_request_max_block_range_bounds_the_searched_range() {
+        let fallback = Some(HEAD - EARLIEST_START + 100);
+        assert!(
+            has_drop_reason(Lookup {
+                event_block_distance_fallback: fallback,
+                max_block_range: Some(HEAD - EARLIEST_START),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            !has_drop_reason(Lookup {
+                event_block_distance_fallback: fallback,
+                max_block_range: Some(HEAD - EARLIEST_START - 1),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// The lookup may have retried over the fallback distance without saying so
+    #[tokio::test]
+    async fn configured_fallback_distance_limits_the_searched_range() {
+        assert!(
+            has_drop_reason(Lookup {
+                event_block_distance_fallback: Some(HEAD - EARLIEST_START),
+                ..Default::default()
+            })
+            .await
+        );
+        assert!(
+            !has_drop_reason(Lookup {
+                event_block_distance_fallback: Some(HEAD - EARLIEST_START - 1),
+                ..Default::default()
+            })
+            .await
+        );
+        // a caller-supplied range is never retried
+        assert!(
+            has_drop_reason(Lookup {
+                block_option: range(EARLIEST_START, HEAD),
+                event_block_distance_fallback: Some(1),
+                ..Default::default()
+            })
+            .await
+        );
+    }
+
+    /// Byte-identical to the response before drop reasons existed
+    #[tokio::test]
+    async fn unknown_without_drop_record_is_unchanged() {
+        let mut pool = pool_without_op();
+        pool.expect_get_dropped_op().returning(|_| Ok(None));
+
+        let status = status_api(pool, None)
+            .get_user_operation_status(B256::repeat_byte(1), EventBlockOptions::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            r#"{"status":"unknown","receipt":null,"userOperation":null,"addedAtBlock":null,"validUntil":null,"validAfter":null,"pendingBundle":null}"#
+        );
+    }
+
+    /// Without the opt-in the drop store is not queried and the response is the same
+    /// as before drop reasons existed, even when a record exists
+    #[tokio::test]
+    async fn drop_reason_needs_the_opt_in_header() {
+        const UNCHANGED: &str = r#"{"status":"unknown","receipt":null,"userOperation":null,"addedAtBlock":null,"validUntil":null,"validAfter":null,"pendingBundle":null}"#;
+        let mut off = Extensions::new();
+        off.insert(DropReasonOptIn(false));
+        let mut on = Extensions::new();
+        on.insert(DropReasonOptIn(true));
+
+        for (ext, lookups) in [(Extensions::new(), 0), (off, 0), (on, 1)] {
+            let mut pool = pool_without_op();
+            pool.expect_get_dropped_op()
+                .times(lookups)
+                .returning(|_| Ok(Some(dropped_op())));
+            let api = status_api(pool, None);
+            let status =
+                RundlerApiServer::get_user_operation_status(&api, &ext, B256::repeat_byte(1), None)
+                    .await
+                    .unwrap();
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json != UNCHANGED, lookups == 1);
+            assert_eq!(status.drop_reason.is_some(), lookups == 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn mined_wins_over_stale_drop_record() {
+        let hash = B256::repeat_byte(1);
+        let mut pool = pool_without_op();
+        // a stale record exists, but must not be consulted or returned
+        pool.expect_get_dropped_op()
+            .times(0)
+            .returning(|_| Ok(Some(dropped_op())));
+
+        let json = status_json(&status_api(pool, Some(mined(hash)))).await;
+        assert_eq!(json["status"], "mined");
+        assert!(json.get("dropReason").is_none());
+    }
+
+    #[tokio::test]
+    async fn drop_store_error_returns_plain_unknown() {
+        let mut pool = pool_without_op();
+        pool.expect_get_dropped_op()
+            .returning(|_| Err(PoolError::Other(anyhow::anyhow!("store down"))));
+
+        let json = status_json(&status_api(pool, None)).await;
+        assert_eq!(json["status"], "unknown");
+        assert!(json.get("dropReason").is_none());
+    }
+
+    #[tokio::test]
+    async fn drop_store_timeout_returns_plain_unknown() {
+        let reason = lookup_drop_reason(
+            B256::ZERO,
+            std::future::pending(),
+            Duration::from_millis(10),
+            &RundlerApiMetrics::default(),
+        )
+        .await;
+        assert_eq!(reason, None);
+    }
 
     const CHAIN_ID: u64 = 1;
     const LATEST: u64 = 5;

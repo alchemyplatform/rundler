@@ -13,6 +13,9 @@
 
 //! Rundler pool types
 
+mod drop;
+pub use drop::*;
+
 mod error;
 pub use error::*;
 

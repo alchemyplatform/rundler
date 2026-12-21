@@ -63,6 +63,7 @@ Headers are **only honored when permissions are enabled** (`--rpc.permissions_en
 | Header                                 | Type               | Field                            |
 | -------------------------------------- | ------------------ | -------------------------------- |
 | `X-Rundler-Max-Block-Range`            | int                | — (header only, see below)       |
+| `X-Rundler-Drop-Reason`                | `true`/`false`     | — (header only, see below)       |
 | `X-Rundler-Trusted`                    | `true`/`false`     | `trusted`                        |
 | `X-Rundler-Max-Ops-In-Pool-For-Sender` | int                | `maxAllowedInPoolForSender`      |
 | `X-Rundler-Underpriced-Accept-Pct`     | int (0–100)        | `underpricedAcceptPct`           |
@@ -80,7 +81,9 @@ Parsing rules:
 
 `X-Rundler-Max-Block-Range` overrides `--user_operation_event_block_distance` for the event lookup on `eth_getUserOperationByHash`, `eth_getUserOperationReceipt`, and `rundler_getUserOperationStatus`, and also caps the `--user_operation_event_block_distance_fallback` retry window. It is lookup configuration, not a user operation permission: it has no counterpart in the positional `permissions` parameter and never affects `eth_sendUserOperation`.
 
-On `eth_sendUserOperation`, when both the permission headers and the positional `permissions` parameter are present, **the headers take precedence** (`X-Rundler-Max-Block-Range` does not count as a permission header for this purpose). The positional parameter remains supported for backwards compatibility and is deprecated in favor of the headers.
+`X-Rundler-Drop-Reason: true` opts the request in to the beta `dropReason` field on [`rundler_getUserOperationStatus`](#rundler_getuseroperationstatus). It is not a user operation permission.
+
+On `eth_sendUserOperation`, when both the permission headers and the positional `permissions` parameter are present, **the headers take precedence** (`X-Rundler-Max-Block-Range` and `X-Rundler-Drop-Reason` do not count as permission headers for this purpose). The positional parameter remains supported for backwards compatibility and is deprecated in favor of the headers.
 
 ### `debug_` Namespace
 
@@ -381,12 +384,68 @@ Response fields:
 - `validUntil`: Unix timestamp (seconds) until which the operation is valid.
 - `validAfter`: Unix timestamp (seconds) after which the operation becomes valid.
 - `pendingBundle`: Information about the pending bundle if status is "pendingBundle".
+- `dropReason`: Beta. Only when the request carries the `X-Rundler-Drop-Reason: true` header (see [per-request permissions](#per-request-permissions-http-headers)), only on an "unknown" status, and only when this bundler has a record of dropping the operation. The field is omitted, not `null`, when there is no record, so a response without it is the same as before this field existed.
 
 The `pendingBundle` object contains:
 
 - `txHash`: The transaction hash of the pending bundle.
 - `sentAtBlock`: The block number at which the bundle was sent.
 - `bundlerAddress`: The address of the bundler that sent the bundle.
+
+`dropReason` is in beta and off by default. It is returned only for a request that carries the header `X-Rundler-Drop-Reason: true`. Like the other `X-Rundler-*` headers, the header is only honored when permissions are enabled (`--rpc.permissions_enabled`); otherwise it is ignored and no `dropReason` is returned. Without the header, or with `false`, the response is the same as before this field existed and the bundler does not look for a drop record. A value other than `true` or `false` is rejected with `400 Bad Request`. Drops are recorded whether or not anyone asks, so a later request with the header can return the reason for an earlier drop.
+
+The `dropReason` object contains:
+
+- `code`: Why the operation was dropped. One of the codes below.
+- `message`: Human-readable detail. The text is not stable; match on `code`.
+- `replacedBy`: The hash of the operation that took this one's place. Only set for `replaced`.
+- `expiredAt`: Unix timestamp (seconds) of the deadline that passed. Only set for `expiredOnChain` and `expiredOffChain`.
+- `droppedAt`: Unix timestamp (seconds) when the drop was recorded.
+- `droppedAtBlock`: The latest confirmed head the drop recorder had observed when the drop was recorded. The recorder follows chain updates separately from the mempool, so this can be a block ahead of or behind the block the mempool was processing. Omitted if unknown.
+
+| `code`            | Meaning | Enforced by | What a client can do |
+| ----------------- | ------- | ----------- | -------------------- |
+| `expiredOnChain`  | The operation's own valid time range has ended, judged by block timestamp. `expiredAt` is the `validUntil` its account or paymaster returned when the bundler validated it; the entry point rejects the operation after that time unless validation now returns a later deadline, which an account or paymaster that reads its deadline from storage can do. | Chain | Sign a new operation with a new deadline, for the same sender and nonce. |
+| `expiredOffChain` | A deadline that only this bundler enforces has passed. The operation itself may still be valid. Today the only such deadline is a bundler sponsorship; `message` names the cause and `expiredAt` is the deadline. | This bundler | Resubmit the same operation (same sender and nonce), with a new sponsorship if it needs one. |
+| `replaced`        | Another operation with the same sender and nonce took its place. Either one with that nonce was mined, so this one can no longer be, or a higher-fee operation replaced it in this bundler's mempool. `replacedBy` is that operation's hash. | Chain (mined), or this bundler (higher fee) | Follow the operation in `replacedBy`. |
+
+New codes may be added. Clients must tolerate a code they do not know, and treat it as "dropped, reason not understood".
+
+Only these removals are recorded. Every other removal has no `dropReason` and reads as plain "unknown": an operation the bundle builder rejected or removed, one dropped with `rundler_dropLocalUserOperation`, one that stayed in the mempool longer than the configured maximum, one removed because an entity it uses was throttled or banned, and one evicted because the mempool was full.
+
+The two reasons that only this bundler enforces (`expiredOffChain`, and `replaced` by a higher-fee operation) are best effort. They say that this bundler stopped trying to include the operation, and why, as of the moment of the response. If a bundle with the operation in it was already broadcast, it can still be mined afterwards, and the status then becomes "mined". Only one operation per sender and nonce can be mined, so do not treat one of these drops as final until that nonce is used on chain.
+
+A drop is **not terminal**. It means this bundler removed the operation from its mempool and will not bundle it again unless it is resubmitted. A dropped operation can still be mined if:
+
+1. a bundle containing it was already broadcast and is mined later, for example on a slow or stuck sequencer,
+2. a reorg orphans the block that held such a bundle and the transaction is mined again, or
+3. the same operation was also sent to another bundler.
+
+The mined lookup always runs first: if a dropped operation is later mined, the status is "mined" and there is no `dropReason`. The record is also deleted when this bundler sees the operation mined, so a mined operation that falls outside the block range the mined lookup searches is reported as plain "unknown".
+
+A `dropReason` is returned only when this request's mined lookup searched every block from the drop to the head. If the operation had been mined after the drop, that lookup would have found it and the status would be "mined". In practice:
+
+- With a limited block range, a reason stops being returned once the drop is older than the searched range. The range is limited by the `fromBlock` you pass, by the bundler's maximum block range (`--user_operation_event_block_distance`, or the `X-Rundler-Max-Block-Range` header, which also caps the fallback distance), and, when the bundler is configured with a fallback block distance (`--user_operation_event_block_distance_fallback`), by that distance for requests without a block range.
+- The searched range has to start at least 16 blocks before `droppedAtBlock`, because `droppedAtBlock` can be a little later than the block the operation was really removed at. The 16 is a judgement, not a derived bound.
+- A range that does not extend to the head, or a block hash, returns no reason. A range with only one bound is first widened to the maximum block range and then checked like any other; without a maximum block range it returns no reason.
+- A reason can be briefly missing right after the drop, and whenever a new block lands while the request is being served. Ask again.
+- A record without a `droppedAtBlock` returns no reason.
+
+Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
+
+- the bundler restarted, the record expired, or the store reached its limit of 100,000 records and evicted the oldest,
+- the store was slow or unavailable,
+- this request did not search every block from the drop to the head (see above),
+- the operation was mined, or was added to the mempool again, or
+- the bundler lost track of a mempool or chain event under load. It then stops returning every record made before that moment, and after a lost chain event also those of the following minute, because it can no longer tell which of them are out of date.
+
+A missing `dropReason` does not mean the operation was not dropped.
+
+Known limits of a returned `dropReason`:
+
+- It describes the moment of the drop. If the operation named in `replacedBy` was mined and a reorg later orphans that block, the record is deleted, unless the bundler has made more than 20,000 such records since; it then stops returning every earlier record instead.
+- An operation resubmitted while a status request is in flight can be reported once more with its old reason.
+- Records are per bundler instance. Another instance does not know that an operation dropped here is pending there.
 
 ```
 # Request
@@ -419,6 +478,14 @@ The `pendingBundle` object contains:
       txHash: "0x...",              // bytes32, pending bundle tx hash
       sentAtBlock: "0x...",         // uint64, block number when bundle was sent
       bundlerAddress: "0x..."       // address, bundler that sent the bundle
+    },
+    dropReason: {                   // omitted unless status is "unknown" and a drop was recorded
+      code: "replaced",             // see the table above
+      message: "replaced by an operation with higher fees", // omitted if none
+      replacedBy: "0x...",          // bytes32, omitted unless code is "replaced"
+      expiredAt: "0x...",           // uint64, unix timestamp (seconds), only for the two expiry codes
+      droppedAt: "0x675890a1",      // uint64, unix timestamp (seconds)
+      droppedAtBlock: "0x1922c5a"   // uint64, omitted if unknown
     }
   }
 }
