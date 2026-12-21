@@ -15,7 +15,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use futures::FutureExt;
-use rundler_provider::{EntryPoint, Providers, ProvidersWithEntryPointT};
+use rundler_provider::{EntryPoint, EvmProvider, Providers, ProvidersWithEntryPointT};
 use rundler_sim::{
     PrecheckerImpl, ReservoirEstimator, Simulator, SponsoredReservoirEstimator,
     simulation::{self, UnsafeSimulator},
@@ -152,10 +152,20 @@ where
         }
 
         if let Some(reader) = self.pool_builder.drop_store_reader() {
+            let head = self
+                .providers
+                .evm()
+                .get_block_number()
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!("drop recorder could not read the head at startup: {error:?}")
+                })
+                .ok();
             let recorder = DropRecorder::new(
                 reader.store().clone(),
                 reader.not_before().clone(),
                 DROP_STORE_WRITE_QUEUE_CAPACITY,
+                head,
             );
             let events = self.event_sender.subscribe();
             let chain_updates = chain_subscriber.subscribe();
