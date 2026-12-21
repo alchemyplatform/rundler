@@ -953,7 +953,7 @@ mod tests {
             fail_deletes: true.into(),
         });
         let reader = DropStoreReader::new(store.clone(), Duration::from_secs(1));
-        let recorder = DropRecorder::new(store.clone(), reader.not_before().clone(), 100);
+        let recorder = DropRecorder::new(store.clone(), reader.not_before().clone(), 100, None);
         let (tx, rx) = mpsc::channel(100);
         tokio::spawn(DropRecorder::write_loop(
             store.clone(),
