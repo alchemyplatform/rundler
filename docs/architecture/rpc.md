@@ -434,6 +434,7 @@ A `dropReason` is returned only when this request's mined lookup searched every 
 Drop records are best effort, and when in doubt the bundler returns no reason rather than one that may be wrong. The maximum retention period is `--pool.drop_store_ttl_secs` (48 hours by default). Records are stored in memory. Besides the removals that are never recorded, a `dropReason` is missing, and the response is plain "unknown", when:
 
 - the bundler restarted, the record expired, or the store reached its limit of 100,000 records and evicted the oldest,
+- the operation was dropped in the first moments after the bundler started, before it had processed its first block. Such a drop is recorded without a `droppedAtBlock` and never gets a reason,
 - the store was slow or unavailable,
 - this request did not search every block from the drop to the head (see above),
 - the operation was mined, or was added to the mempool again, or
