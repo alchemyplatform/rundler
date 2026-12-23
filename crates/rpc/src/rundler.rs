@@ -316,7 +316,7 @@ where
 
         if uo.pre_verification_gas() != 0
             || uo.call_gas_limit() != 0
-            || uo.call_data().is_empty()
+            || !uo.call_data().is_empty()
             || uo.max_fee_per_gas() != 0
         {
             Err(EthRpcError::InvalidParams("Invalid user operation for drop: preVerificationGas, callGasLimit, callData, and maxFeePerGas must be zero".to_string()))?;
@@ -637,11 +637,22 @@ mod tests {
     use alloy_eips::eip7702::Authorization;
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use rundler_provider::{MockEvmProvider, MockFeeEstimator};
-    use rundler_types::{builder::MockBuilder, pool::MockPool};
+    use mockall::predicate::eq;
+    use rundler_provider::{MockEntryPointV0_6, MockEvmProvider, MockFeeEstimator};
+    use rundler_sim::MockGasEstimator;
+    use rundler_types::{
+        EntryPointVersion, StakeInfo, ValidationOutput, ValidationReturnInfo,
+        builder::MockBuilder,
+        pool::MockPool,
+        v0_6::{UserOperationBuilder, UserOperationRequiredFields},
+    };
+    use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::eth::EntryPointRouterBuilder;
+    use crate::eth::{
+        EntryPointRouteImpl, EntryPointRouterBuilder, MAX_CONCURRENT_TRACE_LOOKUPS,
+        UserOperationEventProviderV0_6,
+    };
 
     const CHAIN_ID: u64 = 1;
     const LATEST: u64 = 5;
@@ -779,5 +790,85 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(matches!(err, EthRpcError::InvalidParams(_)), "{err:?}");
+    }
+
+    /// Requests a drop of the pooled operation with the same sender and nonce, using a validly
+    /// signed operation that carries `call_data`.
+    async fn drop_with_call_data(
+        call_data: &'static [u8],
+        pool_calls: usize,
+        pool_hash: B256,
+    ) -> EthResult<Option<B256>> {
+        let chain_spec = ChainSpec::default();
+        let entry_point = chain_spec.entry_point_address_v0_6;
+        let uo = UserOperationBuilder::new(
+            &chain_spec,
+            UserOperationRequiredFields {
+                call_data: call_data.into(),
+                ..Default::default()
+            },
+        )
+        .build();
+
+        let mut ep = MockEntryPointV0_6::new();
+        ep.expect_address().return_const(entry_point);
+        ep.expect_version().return_const(EntryPointVersion::V0_6);
+        ep.expect_simulate_validation().returning(|_, _| {
+            Ok(Ok(ValidationOutput {
+                return_info: ValidationReturnInfo::default(),
+                sender_info: StakeInfo::default(),
+                factory_info: StakeInfo::default(),
+                paymaster_info: StakeInfo::default(),
+                aggregator_info: None,
+            }))
+        });
+
+        let mut pool = MockPool::new();
+        pool.expect_remove_op_by_id()
+            .with(eq(entry_point), eq(uo.id()))
+            .times(pool_calls)
+            .returning(move |_, _| Ok(Some(pool_hash)));
+
+        let router = EntryPointRouterBuilder::default()
+            .add_route(EntryPointRouteImpl::new(
+                ep,
+                MockGasEstimator::new(),
+                UserOperationEventProviderV0_6::new(
+                    chain_spec.clone(),
+                    entry_point,
+                    MockEvmProvider::new(),
+                    None,
+                    Arc::new(Semaphore::new(MAX_CONCURRENT_TRACE_LOOKUPS)),
+                ),
+            ))
+            .build();
+        let api = RundlerApi::new(
+            &chain_spec,
+            router,
+            pool,
+            MockFeeEstimator::new(),
+            MockEvmProvider::new(),
+            Arc::new(MockBuilder::new()),
+            RundlerApiSettings::default(),
+        );
+
+        let uo = UserOperationVariant::from(uo);
+        RundlerApi::drop_local_user_operation(&api, uo.into(), entry_point).await
+    }
+
+    #[tokio::test]
+    async fn drop_with_empty_call_data_removes_the_operation() {
+        let hash = B256::with_last_byte(1);
+        let dropped = drop_with_call_data(&[], 1, hash).await.unwrap();
+        assert_eq!(dropped, Some(hash));
+    }
+
+    #[tokio::test]
+    async fn drop_with_call_data_is_rejected() {
+        let err = drop_with_call_data(&[1], 0, B256::ZERO).await.unwrap_err();
+        assert!(
+            matches!(&err, EthRpcError::InvalidParams(m) if m.contains("callData")),
+            "{err:?}"
+        );
     }
 }
