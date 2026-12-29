@@ -236,7 +236,7 @@ where
         let compressed_len = self
             .blocking_task_pool
             .spawn(move || {
-                let mut buf = vec![0; data.len() * 2];
+                let mut buf = vec![0; rundler_bindings_fastlz::min_output_len(data.len())];
                 rundler_bindings_fastlz::compress(&data, &mut buf).len() as u64
             })
             .await
